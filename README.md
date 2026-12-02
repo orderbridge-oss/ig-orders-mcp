@@ -24,9 +24,9 @@ npx -y ig-orders-mcp setup
 
 Rispondi alle domande:
 - **Ambiente:** `demo` oppure `live`
-- **Chiave API** dell'ambiente scelto
+- **Chiave API** dell'ambiente scelto (al posto dei caratteri compaiono asterischi)
 - **Username IG** (non l'email)
-- **Password IG** (mentre scrivi non compare nulla: è normale)
+- **Password IG** (al posto delle lettere compaiono asterischi)
 - **Conti su cui permettere ordini** (facoltativo, consigliato): per esempio `ABC12`
 - **Size massima per ordine** (facoltativo, consigliato): per esempio `1`
 

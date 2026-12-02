@@ -18,9 +18,9 @@ import { readFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { createInterface } from 'node:readline';
+import { createInterface, cursorTo, clearLine } from 'node:readline';
 
-const VERSION = '0.1.1';
+const VERSION = '0.1.2';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'setup', 'test'];
 export function parseArgs(argv) {
@@ -569,8 +569,22 @@ async function setup(argv) {
   let waiter = null, closed = false, hidden = false;
   rl.on('line', l => { if (waiter) { const w = waiter; waiter = null; w(l.trim()); } else queue.push(l.trim()); });
   rl.on('close', () => { closed = true; if (waiter) { const w = waiter; waiter = null; w(null); } });
-  // Durante la password non si mostra cio' che si digita.
-  rl._writeToOutput = s => { if (!hidden) rl.output.write(s); };
+  // Durante la password la riga si ridisegna da capo: asterischi, con l'ultima lettera digitata
+  // visibile per un attimo (come sui telefoni). Incollando si vedono solo asterischi.
+  let reveal = false, revealTimer = null;
+  const drawMasked = () => {
+    const l = rl.line || '';
+    cursorTo(rl.output, 0);
+    clearLine(rl.output, 1);
+    rl.output.write(reveal && l ? '*'.repeat(l.length - 1) + l.slice(-1) : '*'.repeat(l.length));
+  };
+  rl._writeToOutput = s => {
+    if (!hidden) return rl.output.write(s);
+    clearTimeout(revealTimer);
+    reveal = !s.includes('\n') && s.length === 1 && (rl.line || '').endsWith(s);
+    drawMasked();
+    if (reveal) revealTimer = setTimeout(() => { reveal = false; if (hidden) drawMasked(); }, 700);
+  };
   const ask = q => {
     process.stdout.write(q);
     if (queue.length) return Promise.resolve(queue.shift());
@@ -590,10 +604,10 @@ async function setup(argv) {
     if (a === null) return abort();
     env = a.toLowerCase();
   }
-  const apiKey = await ask(`Chiave API (${env}): `);
+  const apiKey = await askHidden(`Chiave API ${env} (incollala con il clic destro, compaiono asterischi; poi premi Invio):\n`);
   const identifier = await ask('Username IG: ');
   // A capo dopo la domanda: readline ripulisce la riga mentre si digita e la domanda sparirebbe.
-  const password = await askHidden('Password IG (scrivila e premi Invio: non compare nulla, e\' normale):\n');
+  const password = await askHidden('Password IG (al posto delle lettere compaiono asterischi; poi premi Invio):\n');
   const allowed = await ask('Conti su cui permettere ordini, separati da virgola (Invio = tutti): ');
   const maxSize = await ask('Size massima per ordine (Invio = nessun limite): ');
   if ([apiKey, identifier, password, allowed, maxSize].includes(null)) return abort();
