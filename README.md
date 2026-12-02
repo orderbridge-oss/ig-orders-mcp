@@ -1,0 +1,127 @@
+# ig-orders-mcp
+
+Collega ChatGPT (app desktop) al **tuo** conto IG tramite le API ufficiali di IG: consulti conti e strumenti, vedi il margine stimato, inserisci e chiudi ordini dalla chat. Ogni operazione che modifica il conto richiede la tua conferma.
+
+Gira **solo sul tuo computer**: le credenziali restano in un file locale e non passano da nessun server di terzi, a parte IG.
+
+> **Avvertenze.** Software open source fornito "così com'è", senza garanzie (licenza MIT). Non è collegato né approvato da IG. Non fornisce consulenza finanziaria: le decisioni di trading sono solo tue. I CFD sono prodotti complessi e la maggior parte dei conti retail perde denaro. Prova sempre prima su un conto **demo**.
+
+## Cosa serve
+
+- Windows o Mac con l'**app desktop di ChatGPT**
+- **Node.js** versione 18 o superiore: [nodejs.org](https://nodejs.org), versione "LTS". Dopo l'installazione riavvia il computer.
+- Un conto IG con la **chiave API**: su ig.com, My IG → Impostazioni → API. Si crea una chiave per il conto reale e una per il demo.
+
+## Installazione
+
+### 1. Configura le credenziali
+
+Apri il **Prompt dei comandi** (Windows: Start → scrivi `cmd` → Invio; Mac: app Terminale) e incolla:
+
+```
+npx -y ig-orders-mcp setup
+```
+
+Rispondi alle domande:
+- **Ambiente:** `demo` oppure `live`
+- **Chiave API** dell'ambiente scelto
+- **Username IG** (non l'email)
+- **Password IG** (mentre scrivi non compare nulla: è normale)
+- **Conti su cui permettere ordini** (facoltativo, consigliato): per esempio `ABC12`
+- **Size massima per ordine** (facoltativo, consigliato): per esempio `1`
+
+Il file viene salvato in `<cartella utente>/ig-orders/.env`.
+
+### 2. Prova il collegamento
+
+```
+npx -y ig-orders-mcp test
+```
+
+Deve comparire l'elenco dei tuoi conti. Se compare un errore, vedi [Problemi comuni](#problemi-comuni).
+
+### 3. Collega ChatGPT
+
+App desktop di ChatGPT → **Impostazioni → Plugin → scheda MCP → Aggiungi → Aggiungi server MCP**:
+
+| Campo | Windows | Mac |
+|---|---|---|
+| Nome | `ig-orders` | `ig-orders` |
+| Tipo | STDIO | STDIO |
+| Comando da lanciare | `cmd` | `npx` |
+| Argomenti (una casella ciascuno) | `/c` · `npx` · `-y` · `ig-orders-mcp` | `-y` · `ig-orders-mcp` |
+
+Lascia vuoti variabili di ambiente e directory di lavoro, e premi **Salva**.
+
+### 4. Riavvia e prova
+
+Chiudi l'app ChatGPT **del tutto** (anche dall'icona vicino all'orologio), riaprila e in una **chat nuova** scrivi:
+
+```
+Usa ig-orders e mostrami i miei conti IG
+```
+
+## Cosa può fare
+
+| Strumento | Tipo | Cosa fa |
+|---|---|---|
+| `ig_conti` | lettura | Conti, saldo, fondi disponibili, demo o live |
+| `ig_cerca_strumento` | lettura | Cerca uno strumento per nome e trova il codice (epic) |
+| `ig_dettagli_strumento` | lettura | Prezzi, size minima, stop minimo, margine stimato |
+| `ig_posizioni` | lettura | Posizioni aperte |
+| `ig_ordini_pendenti` | lettura | Ordini limite e stop in attesa |
+| `ig_ordine_mercato` | scrittura | Apre una posizione a mercato |
+| `ig_ordine_pendente` | scrittura | Inserisce un ordine LIMIT o STOP |
+| `ig_chiudi_posizione` | scrittura | Chiude **una** posizione, per intero |
+| `ig_cancella_ordine` | scrittura | Cancella **un** ordine pendente |
+
+Non esistono comandi per chiudere tutto o per chiamate libere all'API.
+
+Esempio:
+
+```
+Usa ig-orders. Cerca US 500, mostrami prezzi, size minima e margine per size 0.1 sul conto ABC12.
+Poi prepara un ordine a mercato BUY size 0.1 con stop a 20 punti e target a 40 punti.
+```
+
+ChatGPT ti mostra il riepilogo e ti chiede conferma prima di inviare.
+
+## Sicurezza
+
+- **Conferma sempre tu.** Approva le operazioni "una volta", mai "sempre".
+- **Limita i conti e la size** con le due domande facoltative del setup. Il server rifiuta ordini su altri conti o di size maggiore.
+- **Il margine è una stima** calcolata dalle regole IG dello strumento: controlla sempre anche sulla piattaforma IG.
+- Le credenziali sono salvate **in chiaro** nel file `.env`, sul tuo computer: non condividerlo.
+- Il server non usa mai il browser: se un'operazione fallisce, ChatGPT riporta l'errore e si ferma.
+
+## Problemi comuni
+
+| Errore | Causa | Soluzione |
+|---|---|---|
+| `File di configurazione non trovato` | Setup non eseguito | `npx -y ig-orders-mcp setup` |
+| `error.security.invalid-details` | Username o password sbagliati per quell'ambiente | Rifai il setup con lo **username** (non l'email) |
+| `error.security.api-key-invalid` | Chiave del demo usata sul live, o viceversa | Usa la chiave dell'ambiente scelto |
+| `error.security.api-key-disabled` | Chiave disattivata o cancellata su IG | Attivala o creane una nuova, poi rifai il setup |
+| `client-inactive-must-reapply` | IG considera inattivo il profilo | Contatta IG |
+| `client-suspended` | Troppi login falliti | Attendi o contatta IG, poi correggi le credenziali |
+| `INSUFFICIENT_FUNDS` | Margine insufficiente sul conto | Riduci la size o aggiungi fondi |
+| ChatGPT non vede strumenti nuovi | Conversazione vecchia | Riavvia l'app e apri una **chat nuova** |
+
+## Avanzato: file di configurazione in un'altra cartella
+
+Il percorso si indica come ultimo argomento, senza trattini:
+
+```
+npx -y ig-orders-mcp setup C:\percorso\ig.env
+npx -y ig-orders-mcp test C:\percorso\ig.env
+```
+
+In ChatGPT aggiungi agli argomenti `serve` e il percorso: `/c` · `npx` · `-y` · `ig-orders-mcp` · `serve` · `C:\percorso\ig.env`.
+
+## Aggiornamenti
+
+Con `npx -y` l'app scarica l'ultima versione quando riavvii ChatGPT. Dopo un aggiornamento apri una **chat nuova**.
+
+## Licenza
+
+MIT. Vedi [LICENSE](LICENSE).

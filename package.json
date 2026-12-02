@@ -1,0 +1,38 @@
+{
+  "name": "ig-orders-mcp",
+  "version": "0.1.1",
+  "description": "Server MCP locale per consultare il proprio conto IG e inserire ordini da ChatGPT o da un altro client MCP, tramite le API ufficiali di IG.",
+  "type": "module",
+  "bin": {
+    "ig-orders-mcp": "server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "README.md",
+    "LICENSE",
+    ".env.example"
+  ],
+  "scripts": {
+    "test": "node test/simulato.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "ig",
+    "trading",
+    "chatgpt",
+    "model-context-protocol"
+  ],
+  "author": "orderbridge-oss",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/orderbridge-oss/ig-orders-mcp.git"
+  },
+  "homepage": "https://github.com/orderbridge-oss/ig-orders-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/orderbridge-oss/ig-orders-mcp/issues"
+  }
+}

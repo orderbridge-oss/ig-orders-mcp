@@ -1,0 +1,644 @@
+#!/usr/bin/env node
+// ig-orders-mcp: server MCP locale (STDIO) per operare sul proprio conto IG da un client MCP
+// (pensato per l'app desktop di ChatGPT). Nessuna dipendenza: parla MCP (JSON-RPC, un messaggio
+// per riga) e chiama l'API REST di IG con fetch (login v3, ricerca epic, margine stimato, ordini).
+//
+// Uso:
+//   ig-orders-mcp [serve] [file]    avvia il server MCP (lo lancia il client, non l'utente)
+//   ig-orders-mcp setup [file]      configurazione guidata: chiede le credenziali e salva il file
+//   ig-orders-mcp test [file]       prova il collegamento a IG e mostra i conti
+// [file] = percorso del file di configurazione (default: <cartella utente>/ig-orders/.env).
+// Il percorso e' un argomento senza trattini perche' npm/npx intercetta le opzioni --qualcosa
+// come proprie; --file e --config restano accettati quando si lancia il file con node.
+//
+// Le credenziali stanno in un file perche' alcuni client (l'app ChatGPT) non passano le variabili
+// d'ambiente ai server MCP. In modalita' server stdout e' riservato al protocollo: i log vanno su stderr.
+
+import { readFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { createInterface } from 'node:readline';
+
+const VERSION = '0.1.1';
+export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
+const COMMANDS = ['serve', 'setup', 'test'];
+export function parseArgs(argv) {
+  const rest = argv.slice(2);
+  let command = '', file = null, unknown = null;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--file' || a === '--config') { file = rest[++i] ?? null; continue; }
+    if (a === '--version') { command = command || 'version'; continue; }
+    if (a.startsWith('--')) continue;
+    if (!command && COMMANDS.includes(a)) { command = a; continue; }
+    if (command && !file) { file = a; continue; }
+    unknown = unknown || a;
+  }
+  return { command: command || 'serve', file: file || DEFAULT_CONFIG, unknown };
+}
+const configPath = argv => parseArgs(argv).file;
+
+const log = (...a) => process.stderr.write('[ig-mcp] ' + a.join(' ') + '\n');
+const round = n => Math.round(n * 100) / 100;
+
+// ---------------------------------------------------------------------------
+// Configurazione
+// ---------------------------------------------------------------------------
+export function loadConfig(argv = process.argv) {
+  const path = configPath(argv);
+  let text;
+  try { text = readFileSync(path, 'utf8'); } catch {
+    return { error: `File di configurazione non trovato: ${path}. Crealo con: npx -y ig-orders-mcp setup` };
+  }
+  const kv = {};
+  for (const line of text.replace(/^﻿/, '').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/);
+    if (m) kv[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+  // Ambiente esplicito: IG_ENV=demo|live, oppure IG_DEMO=true|false. Nessun valore predefinito nascosto.
+  let env = (kv.IG_ENV || '').toLowerCase();
+  if (!env && kv.IG_DEMO) env = { true: 'demo', false: 'live' }[kv.IG_DEMO.toLowerCase()] || '';
+  const missing = ['IG_API_KEY', 'IG_IDENTIFIER', 'IG_PASSWORD'].filter(k => !kv[k]);
+  if (!['demo', 'live'].includes(env)) missing.push('IG_ENV (demo o live)');
+  if (missing.length) return { error: `Nel file ${path} mancano: ${missing.join(', ')}` };
+  return {
+    path, env,
+    apiKey: kv.IG_API_KEY, identifier: kv.IG_IDENTIFIER, password: kv.IG_PASSWORD,
+    base: env === 'live' ? 'https://api.ig.com/gateway/deal' : 'https://demo-api.ig.com/gateway/deal',
+    // Facoltativi: conti su cui si puo' operare e size massima per ordine.
+    allowed: (kv.IG_ALLOWED_ACCOUNTS || '').split(',').map(s => s.trim()).filter(Boolean),
+    maxSize: kv.IG_MAX_SIZE ? Number(kv.IG_MAX_SIZE.replace(',', '.')) : null,
+  };
+}
+
+let cfg = { error: 'Configurazione non caricata.' };
+
+// ---------------------------------------------------------------------------
+// Client IG (sessione v3: access token + refresh token, IG-ACCOUNT-ID per conto)
+// ---------------------------------------------------------------------------
+const session = { access: null, refresh: null, exp: 0, accountId: null };
+
+async function igRaw(method, path, { version = '1', body, auth = true, accountId, extraHeaders } = {}) {
+  const headers = {
+    'Content-Type': 'application/json; charset=UTF-8',
+    Accept: 'application/json; charset=UTF-8',
+    'X-IG-API-KEY': cfg.apiKey,
+    Version: version,
+    ...extraHeaders,
+  };
+  if (auth) {
+    headers.Authorization = 'Bearer ' + session.access;
+    headers['IG-ACCOUNT-ID'] = accountId || session.accountId;
+  }
+  const res = await fetch(cfg.base + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const text = await res.text();
+  let json = {};
+  try { json = text ? JSON.parse(text) : {}; } catch {}
+  if (!res.ok) throw Object.assign(new Error(json.errorCode || `HTTP ${res.status}`), { status: res.status });
+  return json;
+}
+
+function takeTokens(o) {
+  session.access = o.access_token;
+  session.refresh = o.refresh_token;
+  session.exp = Date.now() + (Number(o.expires_in) || 60) * 1000;
+}
+
+async function login() {
+  const r = await igRaw('POST', '/session', {
+    version: '3', auth: false,
+    body: { identifier: cfg.identifier, password: cfg.password },
+  });
+  takeTokens(r.oauthToken);
+  session.accountId = r.accountId;
+  log(`login ${cfg.env} riuscito, conto predefinito ${r.accountId}`);
+}
+
+async function ensureSession() {
+  if (session.access && Date.now() < session.exp - 10000) return;
+  if (session.refresh) {
+    try {
+      takeTokens(await igRaw('POST', '/session/refresh-token', { auth: false, body: { refresh_token: session.refresh } }));
+      return;
+    } catch (e) { log('rinnovo token fallito, nuovo login: ' + e.message); }
+  }
+  await login();
+}
+
+async function ig(method, path, opts = {}) {
+  await ensureSession();
+  try { return await igRaw(method, path, opts); }
+  catch (e) {
+    if (e.status !== 401) throw e;
+    session.access = session.refresh = null; // token rifiutato: un solo nuovo tentativo con login pulito
+    await login();
+    return igRaw(method, path, opts);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Logica di dominio
+// ---------------------------------------------------------------------------
+async function getAccounts() {
+  const { accounts } = await ig('GET', '/accounts');
+  return accounts || [];
+}
+
+async function resolveAccount(accountId) {
+  if (!accountId) throw new Error('Indica il conto su cui operare (accountId). Usa ig_conti per vederli.');
+  const accounts = await getAccounts();
+  const acc = accounts.find(a => a.accountId === accountId);
+  if (!acc) throw new Error(`Il conto ${accountId} non risulta tra i tuoi conti (${accounts.map(a => a.accountId).join(', ')}).`);
+  if (cfg.allowed.length && !cfg.allowed.includes(accountId)) {
+    throw new Error(`Il conto ${accountId} non e' tra quelli autorizzati nel file di configurazione (${cfg.allowed.join(', ')}).`);
+  }
+  return acc;
+}
+
+const getMarket = (epic, accountId) => ig('GET', '/markets/' + encodeURIComponent(epic), { version: '3', accountId });
+const instrumentCurrency = m => { const c = m.instrument?.currencies || []; return c.find(x => x.isDefault) || c[0] || null; };
+
+// IG restituisce "3.33" per la leva 30:1, che vale 1/30 esatto: senza correzione il margine esce 333,0 invece di 333,33.
+const pct = p => (Math.abs(p - 3.33) < 0.005 ? 100 / 30 : Number(p));
+
+// Margine stimato (IG non ha un'anteprima ufficiale). Verificato sul ticket IG: EUR/USD 0,1 contratti -> 333,33 EUR.
+// Valore = size x contractSize x prezzo (prezzi gia' in valuta reale); margine a scaglioni (in contratti) o marginFactor;
+// conversione nella valuta del conto con baseExchangeRate (1 valuta del conto = N valuta strumento).
+export function estimateMargin(m, size, price, acc) {
+  const ins = m.instrument || {};
+  const contract = Number(String(ins.contractSize || 1).replace(',', '.')) || 1;
+  const notional = size * contract * price;
+  const bands = (ins.marginDepositBands || []).slice().sort((a, b) => a.min - b.min);
+  let margin;
+  if (bands.length) {
+    margin = 0;
+    for (const b of bands) {
+      const top = b.max == null ? Infinity : b.max;
+      margin += Math.max(0, Math.min(size, top) - b.min) * contract * price * pct(b.margin) / 100;
+    }
+  } else if (ins.marginFactorUnit === 'PERCENTAGE' && Number(ins.marginFactor) > 0) {
+    margin = notional * pct(ins.marginFactor) / 100;
+  } else {
+    return null;
+  }
+  const cur = instrumentCurrency(m);
+  const out = { valorePosizione: round(notional), margine: round(margin), valutaStrumento: cur?.code };
+  if (acc && cur) {
+    if (acc.currency === cur.code) out.margineValutaConto = out.margine;
+    else if (Number(cur.baseExchangeRate) > 0) out.margineValutaConto = round(margin / Number(cur.baseExchangeRate));
+    if (out.margineValutaConto != null) out.valutaConto = acc.currency;
+  }
+  return out;
+}
+
+function marketSummary(m) {
+  const r = m.dealingRules || {}, s = m.snapshot || {}, ins = m.instrument || {};
+  return {
+    epic: ins.epic, nome: ins.name, tipo: ins.type, scadenza: ins.expiry,
+    stato: s.marketStatus, bid: s.bid, offer: s.offer,
+    sizeMinima: r.minDealSize?.value ?? null,
+    distanzaMinimaStopLimite: r.minNormalStopOrLimitDistance
+      ? `${r.minNormalStopOrLimitDistance.value} ${r.minNormalStopOrLimitDistance.unit}` : null,
+    valuta: instrumentCurrency(m)?.code ?? null,
+    valorePerPunto: ins.valueOfOnePip ?? null,
+    dimensioneContratto: ins.contractSize ?? null,
+  };
+}
+
+// Controlli comuni prima di qualsiasi ordine: conto, mercato, size, distanze minime.
+async function prepareOrder(a) {
+  const acc = await resolveAccount(a.accountId);
+  const m = await getMarket(a.epic, a.accountId);
+  const r = m.dealingRules || {};
+  const size = Number(a.size);
+  if (!(size > 0)) throw new Error('Size non valida.');
+  if (r.minDealSize && size < r.minDealSize.value) throw new Error(`Size sotto il minimo dello strumento (${r.minDealSize.value}).`);
+  if (cfg.maxSize && size > cfg.maxSize) throw new Error(`Size oltre il limite impostato nel file di configurazione (${cfg.maxSize}).`);
+  const ms = r.minNormalStopOrLimitDistance;
+  for (const [label, v] of [['stop', a.stopDistance], ['target', a.limitDistance]]) {
+    if (v == null) continue;
+    if (!(Number(v) > 0)) throw new Error(`Distanza ${label} non valida.`);
+    if (ms && ms.unit === 'POINTS' && Number(v) < ms.value) throw new Error(`Distanza ${label} sotto il minimo dello strumento (${ms.value} punti).`);
+  }
+  return { acc, m, size, cur: instrumentCurrency(m) };
+}
+
+async function confirmDeal(ref, accountId) {
+  // La conferma a volte non e' pronta subito dopo l'invio.
+  for (let i = 0; ; i++) {
+    try { return await ig('GET', '/confirms/' + ref, { accountId }); }
+    catch (e) { if (i >= 2) throw e; await new Promise(r => setTimeout(r, 700)); }
+  }
+}
+
+const OK_LABEL = { MARKET: 'Posizione aperta', LIMIT: 'Ordine pendente inserito', STOP: 'Ordine pendente inserito', CLOSE: 'Posizione chiusa', CANCEL: 'Ordine pendente cancellato' };
+
+function dealResult(c, kind) {
+  const ok = c.dealStatus === 'ACCEPTED';
+  const out = {
+    esito: ok ? OK_LABEL[kind] : 'Operazione rifiutata da IG',
+    stato: c.dealStatus, motivo: c.reason,
+    dealId: c.dealId, dealReference: c.dealReference,
+    epic: c.epic, direzione: c.direction, size: c.size, livello: c.level,
+    stop: c.stopLevel ?? null, target: c.limitLevel ?? null,
+  };
+  if (c.profit != null) { out.risultato = c.profit; out.valutaRisultato = c.profitCurrency; }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Strumenti MCP
+// ---------------------------------------------------------------------------
+const READ = { readOnlyHint: true, openWorldHint: true };
+// Gli ordini non sono in sola lettura: ChatGPT chiede conferma prima di ogni chiamata.
+const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+
+const accountIdProp = { type: 'string', description: 'Id del conto IG (es. ABC12). Usa ig_conti per vederli.' };
+const orderProps = {
+  accountId: accountIdProp,
+  epic: { type: 'string', description: "Epic IG dello strumento, preso da ig_cerca_strumento. Mai inventarlo." },
+  direction: { type: 'string', enum: ['BUY', 'SELL'] },
+  size: { type: 'number', description: 'Numero di contratti.' },
+  stopDistance: { type: 'number', description: "Stop in punti di distanza dall'ingresso (facoltativo)." },
+  limitDistance: { type: 'number', description: "Target in punti di distanza dall'ingresso (facoltativo)." },
+};
+
+const TOOLS = [
+  {
+    name: 'ig_conti',
+    title: 'Conti IG',
+    description: 'Elenca i conti IG dell\'utente con saldo e fondi disponibili, e dice se si e\' su demo o live.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: READ,
+    run: async () => {
+      const accounts = await getAccounts();
+      return {
+        ambiente: cfg.env,
+        contoPredefinito: session.accountId,
+        conti: accounts.map(a => ({
+          accountId: a.accountId, nome: a.accountName, tipo: a.accountType, valuta: a.currency,
+          preferito: a.preferred, stato: a.status,
+          saldo: a.balance?.balance, disponibile: a.balance?.available, profittoPerdita: a.balance?.profitLoss,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ig_cerca_strumento',
+    title: 'Cerca strumento IG',
+    description: 'Cerca uno strumento per nome (es. "US 500", "EUR/USD", "Germany 40") e restituisce gli epic IG. Usalo sempre per trovare l\'epic.',
+    inputSchema: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'Nome o parte del nome dello strumento.' } },
+      required: ['query'], additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ query }) => {
+      const { markets } = await ig('GET', '/markets?searchTerm=' + encodeURIComponent(query));
+      return {
+        risultati: (markets || []).slice(0, 15).map(m => ({
+          epic: m.epic, nome: m.instrumentName, tipo: m.instrumentType, scadenza: m.expiry,
+          stato: m.marketStatus, bid: m.bid, offer: m.offer,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ig_dettagli_strumento',
+    title: 'Dettagli e margine',
+    description: 'Regole dello strumento (size minima, distanza minima di stop/target, prezzi) e, se indichi size e conto, il margine stimato. Da chiamare prima di ogni ordine per mostrarlo all\'utente.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        epic: { type: 'string' },
+        accountId: accountIdProp,
+        size: { type: 'number', description: 'Contratti, per stimare il margine (facoltativo).' },
+        direction: { type: 'string', enum: ['BUY', 'SELL'], description: 'Per scegliere il prezzo del calcolo (facoltativo, default BUY).' },
+        level: { type: 'number', description: 'Livello di ingresso per un ordine pendente (facoltativo).' },
+      },
+      required: ['epic'], additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ epic, accountId, size, direction = 'BUY', level }) => {
+      const acc = accountId ? await resolveAccount(accountId) : null;
+      const m = await getMarket(epic, accountId);
+      const out = { strumento: marketSummary(m) };
+      if (size > 0) {
+        const price = Number(level || (direction === 'SELL' ? m.snapshot?.bid : m.snapshot?.offer));
+        const est = price > 0 ? estimateMargin(m, Number(size), price, acc) : null;
+        out.margineStimato = est
+          ? { ...est, prezzoUsato: price, nota: 'Stima dalle regole IG dello strumento: IG non fornisce un\'anteprima ufficiale.' }
+          : 'Non calcolabile: IG non fornisce prezzo o regole di margine per questo strumento.';
+      }
+      return out;
+    },
+  },
+  {
+    name: 'ig_posizioni',
+    title: 'Posizioni aperte',
+    description: 'Elenca le posizioni aperte sul conto indicato (o su quello predefinito).',
+    inputSchema: { type: 'object', properties: { accountId: accountIdProp }, additionalProperties: false },
+    annotations: READ,
+    run: async ({ accountId }) => {
+      if (accountId) await resolveAccount(accountId);
+      const { positions } = await ig('GET', '/positions', { version: '2', accountId });
+      return {
+        posizioni: (positions || []).map(({ position: p, market: m }) => ({
+          dealId: p.dealId, epic: m.epic, nome: m.instrumentName, direzione: p.direction, size: p.size,
+          livello: p.level, stop: p.stopLevel ?? null, target: p.limitLevel ?? null, valuta: p.currency,
+          bid: m.bid, offer: m.offer, apertaIl: p.createdDateUTC,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ig_ordini_pendenti',
+    title: 'Ordini pendenti',
+    description: 'Elenca gli ordini pendenti (limite e stop) sul conto indicato (o su quello predefinito).',
+    inputSchema: { type: 'object', properties: { accountId: accountIdProp }, additionalProperties: false },
+    annotations: READ,
+    run: async ({ accountId }) => {
+      if (accountId) await resolveAccount(accountId);
+      const { workingOrders } = await ig('GET', '/workingorders', { version: '2', accountId });
+      return {
+        ordini: (workingOrders || []).map(({ workingOrderData: o, marketData: m }) => ({
+          dealId: o.dealId, epic: m.epic, nome: m.instrumentName, direzione: o.direction, tipo: o.orderType,
+          size: o.orderSize, livello: o.orderLevel, stopDistanza: o.stopDistance ?? null, targetDistanza: o.limitDistance ?? null,
+          validita: o.timeInForce, creatoIl: o.createdDateUTC,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ig_ordine_mercato',
+    title: 'Ordine a mercato',
+    description: 'Apre una posizione a mercato sul conto indicato. Prima mostra all\'utente strumento, direzione, size, stop, target, conto e margine stimato (ig_dettagli_strumento) e chiama questo strumento solo dopo la sua conferma esplicita.',
+    inputSchema: {
+      type: 'object', properties: orderProps,
+      required: ['accountId', 'epic', 'direction', 'size'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async a => {
+      const { m, size, cur } = await prepareOrder(a);
+      if (m.snapshot?.marketStatus !== 'TRADEABLE') throw new Error('Mercato non negoziabile ora: ' + m.snapshot?.marketStatus);
+      const { dealReference } = await ig('POST', '/positions/otc', {
+        version: '2', accountId: a.accountId,
+        body: {
+          epic: m.instrument.epic, expiry: m.instrument.expiry || '-', direction: a.direction, size,
+          orderType: 'MARKET', guaranteedStop: false, forceOpen: true, currencyCode: cur?.code,
+          stopDistance: a.stopDistance, limitDistance: a.limitDistance,
+        },
+      });
+      log(`ordine a mercato inviato su ${a.accountId}: ${dealReference}`);
+      return { conto: a.accountId, ambiente: cfg.env, ...dealResult(await confirmDeal(dealReference, a.accountId), 'MARKET') };
+    },
+  },
+  {
+    name: 'ig_ordine_pendente',
+    title: 'Ordine pendente',
+    description: 'Inserisce un ordine pendente LIMIT (ingresso a prezzo migliore) o STOP (ingresso a rottura) valido fino a cancellazione. Prima mostra all\'utente tutti i dati e il margine stimato e chiama questo strumento solo dopo la sua conferma esplicita.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...orderProps,
+        type: { type: 'string', enum: ['LIMIT', 'STOP'] },
+        level: { type: 'number', description: 'Livello di ingresso.' },
+      },
+      required: ['accountId', 'epic', 'direction', 'size', 'type', 'level'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async a => {
+      const { m, size, cur } = await prepareOrder(a);
+      const level = Number(a.level);
+      if (!(level > 0)) throw new Error('Livello di ingresso non valido.');
+      // Un LIMIT in BUY va sotto il prezzo attuale, uno STOP in BUY sopra; al contrario per SELL.
+      const ref = Number(a.direction === 'BUY' ? m.snapshot?.offer : m.snapshot?.bid);
+      if (ref > 0) {
+        const wantBelow = (a.type === 'LIMIT') === (a.direction === 'BUY');
+        if ((level < ref) !== wantBelow) {
+          throw new Error(`Un ordine ${a.type} in ${a.direction} va ${wantBelow ? 'sotto' : 'sopra'} il prezzo attuale (${ref}).`);
+        }
+      }
+      const { dealReference } = await ig('POST', '/workingorders/otc', {
+        version: '2', accountId: a.accountId,
+        body: {
+          epic: m.instrument.epic, expiry: m.instrument.expiry || '-', direction: a.direction, size, level,
+          type: a.type, timeInForce: 'GOOD_TILL_CANCELLED', guaranteedStop: false, forceOpen: true,
+          currencyCode: cur?.code, stopDistance: a.stopDistance, limitDistance: a.limitDistance,
+        },
+      });
+      log(`ordine pendente inviato su ${a.accountId}: ${dealReference}`);
+      return { conto: a.accountId, ambiente: cfg.env, ...dealResult(await confirmDeal(dealReference, a.accountId), a.type) };
+    },
+  },
+  {
+    name: 'ig_chiudi_posizione',
+    title: 'Chiudi una posizione',
+    description: 'Chiude a mercato UNA posizione aperta, per l\'intera size, indicata dal suo dealId (da ig_posizioni). Prima mostra all\'utente strumento, direzione, size e conto della posizione e chiama questo strumento solo dopo la sua conferma esplicita.',
+    inputSchema: {
+      type: 'object',
+      properties: { accountId: accountIdProp, dealId: { type: 'string', description: 'dealId della posizione, da ig_posizioni.' } },
+      required: ['accountId', 'dealId'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async ({ accountId, dealId }) => {
+      await resolveAccount(accountId);
+      const { positions } = await ig('GET', '/positions', { version: '2', accountId });
+      const found = (positions || []).find(x => x.position.dealId === dealId);
+      if (!found) throw new Error(`Nessuna posizione aperta con dealId ${dealId} sul conto ${accountId}.`);
+      const { position: p, market: m } = found;
+      // IG chiude con un ordine di direzione opposta; DELETE con corpo si invia come POST + _method: DELETE.
+      const { dealReference } = await ig('POST', '/positions/otc', {
+        version: '1', accountId, extraHeaders: { _method: 'DELETE' },
+        body: { dealId, direction: p.direction === 'BUY' ? 'SELL' : 'BUY', size: p.size, orderType: 'MARKET' },
+      });
+      log(`chiusura inviata su ${accountId}: ${dealReference}`);
+      return {
+        conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
+        posizioneChiusa: { direzione: p.direction, size: p.size, livelloApertura: p.level },
+        ...dealResult(await confirmDeal(dealReference, accountId), 'CLOSE'),
+      };
+    },
+  },
+  {
+    name: 'ig_cancella_ordine',
+    title: 'Cancella un ordine pendente',
+    description: 'Cancella UN ordine pendente indicato dal suo dealId (da ig_ordini_pendenti). Prima mostra all\'utente i dati dell\'ordine e chiama questo strumento solo dopo la sua conferma esplicita.',
+    inputSchema: {
+      type: 'object',
+      properties: { accountId: accountIdProp, dealId: { type: 'string', description: 'dealId dell\'ordine, da ig_ordini_pendenti.' } },
+      required: ['accountId', 'dealId'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async ({ accountId, dealId }) => {
+      await resolveAccount(accountId);
+      const { workingOrders } = await ig('GET', '/workingorders', { version: '2', accountId });
+      const found = (workingOrders || []).find(x => x.workingOrderData.dealId === dealId);
+      if (!found) throw new Error(`Nessun ordine pendente con dealId ${dealId} sul conto ${accountId}.`);
+      const { dealReference } = await ig('DELETE', '/workingorders/otc/' + encodeURIComponent(dealId), { version: '2', accountId });
+      log(`cancellazione inviata su ${accountId}: ${dealReference}`);
+      return {
+        conto: accountId, ambiente: cfg.env, strumento: found.marketData.instrumentName,
+        ...dealResult(await confirmDeal(dealReference, accountId), 'CANCEL'),
+      };
+    },
+  },
+];
+
+// Spiegazioni per gli errori IG piu' frequenti, cosi' ChatGPT puo' dire all'utente cosa fare.
+const HINTS = {
+  'error.security.api-key-invalid': 'Chiave API non valida per questo ambiente (la chiave live non vale sul demo e viceversa).',
+  'error.security.api-key-disabled': 'Chiave API disattivata o cancellata su IG: su ig.com > My IG > Impostazioni > API attivala o creane una nuova, poi rifai il setup.',
+  'error.security.api-key-missing': 'La chiave API non e\' arrivata al server: controlla il file di configurazione.',
+  'error.security.invalid-details': 'Username o password non corretti per questo ambiente.',
+  'service.security.authentication.failure-client-inactive-must-reapply': 'IG considera inattivo il profilo di questo username: va verificato con IG.',
+  'error.security.client-suspended': 'IG ha sospeso l\'accesso del profilo (spesso dopo troppi login falliti).',
+};
+
+async function callTool(name, args) {
+  const tool = TOOLS.find(t => t.name === name);
+  if (!tool) return { content: [{ type: 'text', text: 'Strumento sconosciuto: ' + name }], isError: true };
+  if (cfg.error) return { content: [{ type: 'text', text: cfg.error }], isError: true };
+  try {
+    const out = await tool.run(args || {});
+    return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
+  } catch (e) {
+    const msg = e.message || String(e);
+    const hint = HINTS[msg] || (msg.includes('no access to the relevant exchange')
+      ? 'IG non abilita questo utente API a negoziare su questo mercato: va chiesto a IG.' : '');
+    log(`errore in ${name}: ${msg}`);
+    return { content: [{ type: 'text', text: `Errore: ${msg}${hint ? '\n' + hint : ''}` }], isError: true };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Protocollo MCP su stdio
+// ---------------------------------------------------------------------------
+const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const INSTRUCTIONS = [
+  'Server per operare sui conti IG dell\'utente tramite API.',
+  'Per trovare uno strumento usa sempre ig_cerca_strumento: non inventare mai gli epic.',
+  'Prima di un ordine chiama ig_dettagli_strumento con size e conto, mostra all\'utente strumento, epic, conto, direzione, size, stop, target e margine stimato, e procedi solo dopo la sua conferma esplicita.',
+  'Chiudi posizioni o cancella ordini solo quando l\'utente lo chiede per una posizione o un ordine preciso, dopo avergliene mostrato i dati: mai piu\' di uno per volta senza una sua richiesta esplicita per ciascuno.',
+  'Opera solo sul conto che l\'utente ha indicato. Se un\'operazione fallisce, riporta l\'errore e fermati: non usare il browser o altre strade.',
+].join(' ');
+
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\n');
+
+async function handle(msg) {
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return; // notifiche (es. notifications/initialized): nessuna risposta
+  try {
+    let result;
+    switch (method) {
+      case 'initialize':
+        result = {
+          protocolVersion: SUPPORTED.includes(params?.protocolVersion) ? params.protocolVersion : SUPPORTED[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: 'ig-orders', version: VERSION },
+          instructions: INSTRUCTIONS,
+        };
+        break;
+      case 'ping':
+        result = {};
+        break;
+      case 'tools/list':
+        result = { tools: TOOLS.map(({ run, ...t }) => t) };
+        break;
+      case 'tools/call':
+        result = await callTool(params?.name, params?.arguments);
+        break;
+      default:
+        return send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Metodo non supportato: ' + method } });
+    }
+    send({ jsonrpc: '2.0', id, result });
+  } catch (e) {
+    send({ jsonrpc: '2.0', id, error: { code: -32603, message: e.message } });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Comandi per l'utente: setup guidato e prova del collegamento
+// ---------------------------------------------------------------------------
+async function setup(argv) {
+  const path = configPath(argv);
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  // Le risposte possono arrivare una alla volta (digitate) o tutte insieme (incollate): si accodano.
+  const queue = [];
+  let waiter = null, closed = false, hidden = false;
+  rl.on('line', l => { if (waiter) { const w = waiter; waiter = null; w(l.trim()); } else queue.push(l.trim()); });
+  rl.on('close', () => { closed = true; if (waiter) { const w = waiter; waiter = null; w(null); } });
+  // Durante la password non si mostra cio' che si digita.
+  rl._writeToOutput = s => { if (!hidden) rl.output.write(s); };
+  const ask = q => {
+    process.stdout.write(q);
+    if (queue.length) return Promise.resolve(queue.shift());
+    if (closed) return Promise.resolve(null);
+    return new Promise(r => { waiter = r; });
+  };
+  const askHidden = async q => { hidden = true; const a = await ask(q); hidden = false; process.stdout.write('\n'); return a; };
+  const abort = () => { rl.close(); console.log('\nConfigurazione interrotta: nessun file salvato.'); process.exitCode = 1; };
+
+  console.log(`\nConfigurazione di ig-orders-mcp ${VERSION}`);
+  console.log('Le credenziali restano solo su questo computer, nel file:\n  ' + path + '\n');
+  console.log('La chiave API si crea su ig.com: My IG > Impostazioni > API (una per il conto reale, una per il demo).');
+  console.log('Usa lo USERNAME IG, non l\'indirizzo email.\n');
+  let env = '';
+  while (!['demo', 'live'].includes(env)) {
+    const a = await ask('Ambiente: scrivi demo oppure live: ');
+    if (a === null) return abort();
+    env = a.toLowerCase();
+  }
+  const apiKey = await ask(`Chiave API (${env}): `);
+  const identifier = await ask('Username IG: ');
+  // A capo dopo la domanda: readline ripulisce la riga mentre si digita e la domanda sparirebbe.
+  const password = await askHidden('Password IG (scrivila e premi Invio: non compare nulla, e\' normale):\n');
+  const allowed = await ask('Conti su cui permettere ordini, separati da virgola (Invio = tutti): ');
+  const maxSize = await ask('Size massima per ordine (Invio = nessun limite): ');
+  if ([apiKey, identifier, password, allowed, maxSize].includes(null)) return abort();
+  rl.close();
+
+  if (!apiKey || !identifier || !password) { console.log('\nChiave, username e password sono obbligatori: nessun file salvato.'); process.exitCode = 1; return; }
+  const lines = [`IG_ENV=${env}`, `IG_API_KEY=${apiKey}`, `IG_IDENTIFIER=${identifier}`, `IG_PASSWORD=${password}`];
+  if (allowed) lines.push(`IG_ALLOWED_ACCOUNTS=${allowed.replace(/\s+/g, '')}`);
+  if (maxSize) lines.push(`IG_MAX_SIZE=${maxSize.replace(',', '.')}`);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, lines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
+  console.log('\nConfigurazione salvata in ' + path);
+  console.log('Per provare il collegamento: npx -y ig-orders-mcp test' + (path === DEFAULT_CONFIG ? '' : ` "${path}"`) + '\n');
+}
+
+async function testConnection(argv) {
+  cfg = loadConfig(argv);
+  if (cfg.error) { console.log(cfg.error); process.exitCode = 1; return; }
+  console.log(`Ambiente ${cfg.env}, configurazione ${cfg.path}`);
+  const r = await callTool('ig_conti', {});
+  console.log(r.content[0].text);
+  if (r.isError) process.exitCode = 1;
+}
+
+// Solo per le prove automatiche (IG simulato): non usato dal server.
+export const _test = { callTool, setConfig: c => { cfg = c; }, session };
+
+// Avvio diretto o tramite npx/bin (che su Mac e Linux passa da un link simbolico).
+let isMain = false;
+try { isMain = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch {}
+if (isMain) {
+  const argv = process.argv;
+  const { command, unknown } = parseArgs(argv);
+  if (unknown) { console.log(`Argomento non riconosciuto: ${unknown}. Comandi: setup, test, serve.`); process.exitCode = 1; }
+  else if (command === 'setup') await setup(argv);
+  else if (command === 'test') await testConnection(argv);
+  else if (command === 'version') console.log(VERSION);
+  else {
+    cfg = loadConfig(argv);
+    log(cfg.error ? 'configurazione non valida: ' + cfg.error : `avviato ${VERSION}, ambiente ${cfg.env}, configurazione ${cfg.path}`);
+    createInterface({ input: process.stdin }).on('line', line => {
+      if (!line.trim()) return;
+      let msg;
+      try { msg = JSON.parse(line); } catch { return log('messaggio non JSON ignorato'); }
+      handle(msg).catch(e => log('errore interno: ' + e.message));
+    });
+  }
+}

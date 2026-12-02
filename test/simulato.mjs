@@ -1,0 +1,147 @@
+// Prove senza rete e senza credenziali: IG simulato, nessuna chiamata vera.
+// Esegui con: npm test
+import { spawn } from 'node:child_process';
+import { writeFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import assert from 'node:assert/strict';
+
+const server = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
+const { estimateMargin, loadConfig, parseArgs, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
+const tmp = mkdtempSync(join(tmpdir(), 'ig-orders-test-'));
+let passed = 0;
+const ok = (name, fn) => Promise.resolve(fn()).then(() => { passed++; console.log('ok  ' + name); });
+
+// --- Margine: EUR/USD reale (ticket IG: 0,1 contratti = 333,33 EUR) e scaglione al 15%
+const eurusd = { instrument: { contractSize: '100000', currencies: [{ code: 'USD', baseExchangeRate: 1.121445 }],
+  marginDepositBands: [{ min: 0, max: 57.8, margin: 3.33 }, { min: 57.8, max: 289, margin: 3.33 }, { min: 289, max: 462.4, margin: 3.33 }, { min: 462.4, max: null, margin: 15 }] } };
+await ok('margine EUR/USD 0,1 contratti in EUR', () => assert.equal(estimateMargin(eurusd, 0.1, 1.12149, { currency: 'EUR' }).margineValutaConto, 333.35));
+await ok('margine con scaglione al 15%', () => assert.equal(estimateMargin(eurusd, 500, 1.12149, { currency: 'EUR' }).margine, 2361110.28));
+const us500 = { instrument: { contractSize: '1', currencies: [{ code: 'USD', baseExchangeRate: 1.0858 }], marginDepositBands: [{ min: 0, max: null, margin: 5 }] } };
+await ok('margine indice al 5%', () => assert.equal(estimateMargin(us500, 1, 7392.61, { currency: 'USD' }).margineValutaConto, 369.63));
+
+// --- Configurazione
+const f = join(tmp, 'cfg.env');
+await ok('file mancante', () => assert.match(loadConfig(['', '', '--config', join(tmp, 'no.env')]).error, /non trovato/));
+writeFileSync(f, 'IG_API_KEY=x\nIG_IDENTIFIER=y\nIG_PASSWORD=z\n');
+await ok('ambiente obbligatorio', () => assert.match(loadConfig(['', '', '--config', f]).error, /IG_ENV/));
+writeFileSync(f, '﻿IG_API_KEY=x\r\nIG_IDENTIFIER=y\r\nIG_PASSWORD=z\r\nIG_DEMO=false\r\n');
+await ok('IG_DEMO=false con BOM e CRLF = live', () => assert.equal(loadConfig(['', '', '--config', f]).env, 'live'));
+
+// --- IG simulato per gli strumenti
+const calls = [];
+globalThis.fetch = async (url, opts) => {
+  const path = url.replace(/^https:\/\/[^/]+\/gateway\/deal/, '');
+  const h = opts.headers;
+  calls.push({ method: opts.method, path, version: h.Version, account: h['IG-ACCOUNT-ID'], _method: h._method, body: opts.body ? JSON.parse(opts.body) : undefined });
+  const res = o => ({ ok: true, status: 200, text: async () => JSON.stringify(o) });
+  if (path === '/session') return res({ oauthToken: { access_token: 'a', refresh_token: 'r', expires_in: '1800' }, accountId: 'AAA11' });
+  if (path === '/accounts') return res({ accounts: [{ accountId: 'AAA11', currency: 'EUR', balance: { available: 100 } }, { accountId: 'BBB22', currency: 'EUR' }] });
+  if (path === '/markets/EPIC.TEST') return res({ instrument: { epic: 'EPIC.TEST', name: 'Test', expiry: '-', contractSize: '1', currencies: [{ code: 'EUR', isDefault: true }], marginDepositBands: [{ min: 0, max: null, margin: 5 }] }, dealingRules: { minDealSize: { value: 0.1 }, minNormalStopOrLimitDistance: { value: 2, unit: 'POINTS' } }, snapshot: { marketStatus: 'TRADEABLE', bid: 100, offer: 101 } });
+  if (path === '/positions' && opts.method === 'GET') return res({ positions: [{ position: { dealId: 'D1', direction: 'BUY', size: 0.04, level: 1.12 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test' } }] });
+  if (path === '/positions/otc' || path === '/workingorders/otc' || path === '/workingorders/otc/W1') return res({ dealReference: 'R1' });
+  if (path === '/workingorders') return res({ workingOrders: [{ workingOrderData: { dealId: 'W1' }, marketData: { instrumentName: 'Test' } }] });
+  if (path === '/confirms/R1') return res({ dealStatus: 'ACCEPTED', reason: 'SUCCESS', dealId: 'D1' });
+  return { ok: false, status: 404, text: async () => JSON.stringify({ errorCode: 'non simulato ' + path }) };
+};
+_test.setConfig({ env: 'live', base: 'https://api.ig.com/gateway/deal', apiKey: 'k', identifier: 'u', password: 'p', allowed: ['AAA11'], maxSize: 1 });
+const call = (n, a) => _test.callTool(n, a);
+const sent = p => calls.filter(c => c.path === p && c.method !== 'GET');
+
+await ok('ordine a mercato: richiesta corretta', async () => {
+  const r = await call('ig_ordine_mercato', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 0.5, stopDistance: 5 });
+  assert.ok(!r.isError, r.content[0].text);
+  const c = sent('/positions/otc').at(-1);
+  assert.deepEqual([c.method, c.version, c.account, c.body.direction, c.body.size, c.body.orderType, c.body.stopDistance], ['POST', '2', 'AAA11', 'BUY', 0.5, 'MARKET', 5]);
+});
+await ok('size sotto il minimo: niente invio', async () => {
+  const n = sent('/positions/otc').length;
+  assert.ok((await call('ig_ordine_mercato', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 0.01 })).isError);
+  assert.equal(sent('/positions/otc').length, n);
+});
+await ok('size oltre IG_MAX_SIZE: niente invio', async () => assert.ok((await call('ig_ordine_mercato', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 2 })).isError));
+await ok('stop sotto la distanza minima: niente invio', async () => assert.ok((await call('ig_ordine_mercato', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 0.5, stopDistance: 1 })).isError));
+await ok('conto non autorizzato: niente invio', async () => {
+  const n = calls.length;
+  assert.ok((await call('ig_ordine_mercato', { accountId: 'BBB22', epic: 'EPIC.TEST', direction: 'BUY', size: 0.5 })).isError);
+  assert.deepEqual(calls.slice(n).map(c => c.path), ['/accounts']);
+});
+await ok('ordine LIMIT dal lato sbagliato: niente invio', async () => assert.ok((await call('ig_ordine_pendente', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 0.5, type: 'LIMIT', level: 150 })).isError));
+await ok('ordine LIMIT corretto', async () => {
+  assert.ok(!(await call('ig_ordine_pendente', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 0.5, type: 'LIMIT', level: 90 })).isError);
+  const c = sent('/workingorders/otc').at(-1);
+  assert.deepEqual([c.body.type, c.body.level, c.body.timeInForce], ['LIMIT', 90, 'GOOD_TILL_CANCELLED']);
+});
+await ok('chiusura: ordine opposto sullo stesso dealId', async () => {
+  assert.ok(!(await call('ig_chiudi_posizione', { accountId: 'AAA11', dealId: 'D1' })).isError);
+  const c = sent('/positions/otc').at(-1);
+  assert.deepEqual([c.method, c._method, c.version, c.body], ['POST', 'DELETE', '1', { dealId: 'D1', direction: 'SELL', size: 0.04, orderType: 'MARKET' }]);
+});
+await ok('chiusura di un dealId inesistente: niente invio', async () => {
+  const n = sent('/positions/otc').length;
+  assert.ok((await call('ig_chiudi_posizione', { accountId: 'AAA11', dealId: 'ZZZ' })).isError);
+  assert.equal(sent('/positions/otc').length, n);
+});
+await ok('cancellazione ordine pendente', async () => {
+  assert.ok(!(await call('ig_cancella_ordine', { accountId: 'AAA11', dealId: 'W1' })).isError);
+  assert.equal(sent('/workingorders/otc/W1').at(-1).method, 'DELETE');
+});
+
+// --- Protocollo MCP su stdio (senza configurazione: nessuna chiamata a IG)
+await ok('protocollo: initialize, tools/list, errore di configurazione', () => new Promise((done, fail) => {
+  const p = spawn(process.execPath, [server, '--config', join(tmp, 'assente.env')], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '';
+  p.stdout.on('data', d => (out += d));
+  const send = m => p.stdin.write(JSON.stringify(m) + '\n');
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ig_conti', arguments: {} } });
+  setTimeout(() => {
+    p.kill();
+    try {
+      const msgs = out.trim().split('\n').map(l => JSON.parse(l));
+      const byId = Object.fromEntries(msgs.map(m => [m.id, m]));
+      assert.equal(byId[1].result.serverInfo.name, 'ig-orders');
+      assert.equal(byId[2].result.tools.length, 9);
+      assert.equal(byId[2].result.tools.filter(t => !t.annotations.readOnlyHint).length, 4);
+      assert.ok(byId[3].result.isError && /setup/.test(byId[3].result.content[0].text));
+      done();
+    } catch (e) { fail(e); }
+  }, 1500);
+}));
+
+// --- Argomenti: il percorso del file e' posizionale (npx intercetta le opzioni --qualcosa)
+await ok('argomenti', () => {
+  const p = a => parseArgs(['node', 'server.mjs', ...a]);
+  assert.deepEqual(p([]), { command: 'serve', file: DEFAULT_CONFIG, unknown: null });
+  assert.deepEqual(p(['setup', 'C:\\x\\.env']), { command: 'setup', file: 'C:\\x\\.env', unknown: null });
+  assert.deepEqual(p(['test', '--file', 'y.env']), { command: 'test', file: 'y.env', unknown: null });
+  assert.equal(p(['boh']).unknown, 'boh');
+});
+
+// --- Setup guidato con risposte incollate tutte insieme
+const runSetup = (file, input) => new Promise(done => {
+  const p = spawn(process.execPath, [server, 'setup', file], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '';
+  p.stdout.on('data', d => (out += d));
+  p.on('close', code => done({ code, out }));
+  p.stdin.end(input);
+});
+await ok('setup: risposte incollate, ambiente sbagliato poi corretto', async () => {
+  const file = join(tmp, 'setup', '.env');
+  const r = await runSetup(file, 'boh\nlive\nKEY123\nutente\npass\nAAA11, BBB22\n0,5\n');
+  assert.equal(r.code, 0, r.out);
+  const c = loadConfig(['', '', '--file', file]);
+  assert.deepEqual([c.env, c.apiKey, c.identifier, c.password, c.allowed, c.maxSize], ['live', 'KEY123', 'utente', 'pass', ['AAA11', 'BBB22'], 0.5]);
+  assert.ok(!r.out.includes('pass\n'), 'la password non deve comparire');
+});
+await ok('setup: risposte incomplete, nessun file', async () => {
+  const file = join(tmp, 'incompleto', '.env');
+  const r = await runSetup(file, 'demo\nKEY\n');
+  assert.equal(r.code, 1);
+  assert.match(loadConfig(['', '', '--file', file]).error, /non trovato/);
+});
+
+console.log(`\n${passed} prove superate.`);
