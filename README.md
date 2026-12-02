@@ -8,7 +8,7 @@ Gira **solo sul tuo computer**: le credenziali restano in un file locale e non p
 
 ## Cosa serve
 
-- Windows o Mac con l'**app desktop di ChatGPT**
+- Windows o Mac con l'**app desktop di ChatGPT** (oppure di Claude)
 - **Node.js** versione 18 o superiore: [nodejs.org](https://nodejs.org), versione "LTS". Dopo l'installazione riavvia il computer.
 - Un conto IG con la **chiave API**: su ig.com, My IG → Impostazioni → API. Si crea una chiave per il conto reale e una per il demo.
 
@@ -60,6 +60,16 @@ Chiudi l'app ChatGPT **del tutto** (anche dall'icona vicino all'orologio), riapr
 ```
 Usa ig-orders e mostrami i miei conti IG
 ```
+
+### In alternativa: Claude Desktop
+
+Se usi l'**app desktop di Claude** invece di ChatGPT, dopo i passi 1 e 2 basta un comando:
+
+```
+npx -y ig-orders-mcp claude
+```
+
+Aggiunge `ig-orders` alla configurazione di Claude senza toccare gli altri server e salva una copia del file precedente. Poi chiudi Claude **del tutto**, riaprilo e scrivi la stessa frase di prova. Se il comando dice che non trova la configurazione: in Claude apri **Impostazioni → Sviluppatore → Modifica configurazione**, chiudi Claude e rilancia il comando.
 
 ## Cosa può fare
 

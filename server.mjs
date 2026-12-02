@@ -7,6 +7,7 @@
 //   ig-orders-mcp [serve] [file]    avvia il server MCP (lo lancia il client, non l'utente)
 //   ig-orders-mcp setup [file]      configurazione guidata: chiede le credenziali e salva il file
 //   ig-orders-mcp test [file]       prova il collegamento a IG e mostra i conti
+//   ig-orders-mcp claude [file]     aggiunge il server alla configurazione di Claude Desktop
 // [file] = percorso del file di configurazione (default: <cartella utente>/ig-orders/.env).
 // Il percorso e' un argomento senza trattini perche' npm/npx intercetta le opzioni --qualcosa
 // come proprie; --file e --config restano accettati quando si lancia il file con node.
@@ -14,15 +15,15 @@
 // Le credenziali stanno in un file perche' alcuni client (l'app ChatGPT) non passano le variabili
 // d'ambiente ai server MCP. In modalita' server stdout e' riservato al protocollo: i log vanno su stderr.
 
-import { readFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 
-const VERSION = '0.1.2';
+const VERSION = '0.1.3';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
-const COMMANDS = ['serve', 'setup', 'test'];
+const COMMANDS = ['serve', 'setup', 'test', 'claude'];
 export function parseArgs(argv) {
   const rest = argv.slice(2);
   let command = '', file = null, unknown = null;
@@ -632,6 +633,74 @@ async function testConnection(argv) {
   if (r.isError) process.exitCode = 1;
 }
 
+// ---------------------------------------------------------------------------
+// Comando "claude": aggiunge il server alla configurazione di Claude Desktop
+// ---------------------------------------------------------------------------
+// Claude Desktop ha spostato il file piu' volte: si cercano tutte le posizioni note e si
+// aggiornano i file che esistono gia'. Se non ce n'e' nessuno, Claude non e' mai stato aperto
+// con la configurazione: si chiede di aprirla una volta da Claude invece di indovinare dove crearla.
+// IG_CLAUDE_CONFIG (percorso di un file) sostituisce la ricerca: serve alle prove automatiche.
+export function findClaudeConfigs(env = process.env, home = homedir(), platform = process.platform) {
+  if (env.IG_CLAUDE_CONFIG) return [env.IG_CLAUDE_CONFIG];
+  const name = 'claude_desktop_config.json';
+  const found = [];
+  const exists = p => { try { readFileSync(p); return true; } catch { return false; } };
+  const subdirs = d => { try { return readdirSync(d, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => join(d, e.name)); } catch { return []; } };
+  if (platform === 'win32') {
+    const local = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    const roaming = env.APPDATA || join(home, 'AppData', 'Roaming');
+    for (const d of subdirs(join(local, 'Claude-Data'))) found.push(join(d, name));
+    for (const d of subdirs(join(local, 'Packages')).filter(d => /[\\/]Claude_[^\\/]+$/.test(d))) found.push(join(d, 'LocalCache', 'Roaming', 'Claude', name));
+    found.push(join(roaming, 'Claude', name));
+  } else if (platform === 'darwin') {
+    found.push(join(home, 'Library', 'Application Support', 'Claude', name));
+  } else {
+    found.push(join(env.XDG_CONFIG_HOME || join(home, '.config'), 'Claude', name));
+  }
+  return found.filter(exists);
+}
+
+export function claudeServerEntry(file, platform = process.platform) {
+  const extra = file && file !== DEFAULT_CONFIG ? ['serve', file] : [];
+  if (platform === 'win32') return { command: 'cmd', args: ['/c', 'npx', '-y', 'ig-orders-mcp', ...extra] };
+  // Su Mac le app aperte dal Dock non vedono il PATH di Node: si passa dalla shell di login.
+  if (platform === 'darwin') return { command: '/bin/zsh', args: ['-lc', ['npx', '-y', 'ig-orders-mcp', ...extra.map(a => `'${a.replace(/'/g, `'\\''`)}'`)].join(' ')] };
+  return { command: 'npx', args: ['-y', 'ig-orders-mcp', ...extra] };
+}
+
+function configureClaude(argv) {
+  const file = configPath(argv);
+  if (loadConfig(argv).error) {
+    console.log(`Prima configura le credenziali IG con: npx -y ig-orders-mcp setup${file === DEFAULT_CONFIG ? '' : ` "${file}"`}`);
+    process.exitCode = 1; return;
+  }
+  const targets = findClaudeConfigs();
+  if (!targets.length) {
+    console.log('Non trovo la configurazione di Claude Desktop.');
+    console.log('Apri Claude > Impostazioni > Sviluppatore > Modifica configurazione (crea il file), chiudi Claude e rilancia questo comando.');
+    process.exitCode = 1; return;
+  }
+  for (const t of targets) {
+    let data = {};
+    const text = readFileSync(t, 'utf8').replace(/^﻿/, '');
+    if (text.trim()) {
+      try { data = JSON.parse(text); } catch {
+        console.log(`Il file ${t} non e' un JSON valido: non lo tocco. Correggilo o svuotalo e rilancia.`);
+        process.exitCode = 1; continue;
+      }
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) { console.log(`Formato inatteso in ${t}: non lo tocco.`); process.exitCode = 1; continue; }
+    const backup = `${t}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    writeFileSync(backup, text, 'utf8');
+    data.mcpServers = data.mcpServers && typeof data.mcpServers === 'object' ? data.mcpServers : {};
+    data.mcpServers['ig-orders'] = claudeServerEntry(file);
+    writeFileSync(t, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    console.log(`Claude Desktop configurato: ${t}`);
+    console.log(`Copia di sicurezza del file precedente: ${backup}`);
+  }
+  if (!process.exitCode) console.log('\nOra chiudi Claude del tutto (anche dall\'icona vicino all\'orologio), riaprilo e scrivi:\n  Usa ig-orders e mostrami i miei conti IG\n');
+}
+
 // Solo per le prove automatiche (IG simulato): non usato dal server.
 export const _test = { callTool, setConfig: c => { cfg = c; }, session };
 
@@ -641,9 +710,10 @@ try { isMain = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSy
 if (isMain) {
   const argv = process.argv;
   const { command, unknown } = parseArgs(argv);
-  if (unknown) { console.log(`Argomento non riconosciuto: ${unknown}. Comandi: setup, test, serve.`); process.exitCode = 1; }
+  if (unknown) { console.log(`Argomento non riconosciuto: ${unknown}. Comandi: setup, test, claude, serve.`); process.exitCode = 1; }
   else if (command === 'setup') await setup(argv);
   else if (command === 'test') await testConnection(argv);
+  else if (command === 'claude') configureClaude(argv);
   else if (command === 'version') console.log(VERSION);
   else {
     cfg = loadConfig(argv);

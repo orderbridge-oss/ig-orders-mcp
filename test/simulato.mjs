@@ -1,14 +1,14 @@
 // Prove senza rete e senza credenziali: IG simulato, nessuna chiamata vera.
 // Esegui con: npm test
 import { spawn } from 'node:child_process';
-import { writeFileSync, mkdtempSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const server = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
-const { estimateMargin, loadConfig, parseArgs, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
+const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, DEFAULT_CONFIG, _test } =await import(pathToFileURL(server).href);
 const tmp = mkdtempSync(join(tmpdir(), 'ig-orders-test-'));
 let passed = 0;
 const ok = (name, fn) => Promise.resolve(fn()).then(() => { passed++; console.log('ok  ' + name); });
@@ -142,6 +142,46 @@ await ok('setup: risposte incomplete, nessun file', async () => {
   const r = await runSetup(file, 'demo\nKEY\n');
   assert.equal(r.code, 1);
   assert.match(loadConfig(['', '', '--file', file]).error, /non trovato/);
+});
+
+// --- Comando "claude": aggiunge il server senza toccare gli altri, con copia di sicurezza
+const runClaude = (cfgFile, claudeFile) => new Promise(done => {
+  const p = spawn(process.execPath, [server, 'claude', cfgFile], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, IG_CLAUDE_CONFIG: claudeFile } });
+  let out = '';
+  p.stdout.on('data', d => (out += d));
+  p.on('close', code => done({ code, out }));
+});
+await ok('claude: aggiunge ig-orders e conserva gli altri server', async () => {
+  const cfgFile = join(tmp, 'setup', '.env');
+  const claudeFile = join(tmp, 'claude_desktop_config.json');
+  writeFileSync(claudeFile, '﻿' + JSON.stringify({ mcpServers: { forecaster: { command: 'x', args: ['y'] } }, altro: 1 }));
+  const r = await runClaude(cfgFile, claudeFile);
+  assert.equal(r.code, 0, r.out);
+  const d = JSON.parse(readFileSync(claudeFile, 'utf8'));
+  assert.deepEqual(d.mcpServers.forecaster, { command: 'x', args: ['y'] });
+  assert.equal(d.altro, 1);
+  assert.deepEqual(d.mcpServers['ig-orders'], claudeServerEntry(cfgFile));
+  assert.ok(readdirSync(tmp).some(n => n.startsWith('claude_desktop_config.json.bak-')), 'manca la copia di sicurezza');
+});
+await ok('claude: JSON rotto, file non toccato', async () => {
+  const claudeFile = join(tmp, 'rotto.json');
+  writeFileSync(claudeFile, '{ "mcpServers": ');
+  const r = await runClaude(join(tmp, 'setup', '.env'), claudeFile);
+  assert.equal(r.code, 1);
+  assert.equal(readFileSync(claudeFile, 'utf8'), '{ "mcpServers": ');
+});
+await ok('claude: senza setup non configura', async () => {
+  const claudeFile = join(tmp, 'vuoto.json');
+  writeFileSync(claudeFile, '');
+  const r = await runClaude(join(tmp, 'nessuno', '.env'), claudeFile);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /setup/);
+  assert.equal(readFileSync(claudeFile, 'utf8'), '');
+});
+await ok('claude: comando per sistema', () => {
+  assert.deepEqual(claudeServerEntry(DEFAULT_CONFIG, 'win32'), { command: 'cmd', args: ['/c', 'npx', '-y', 'ig-orders-mcp'] });
+  assert.deepEqual(claudeServerEntry(DEFAULT_CONFIG, 'darwin'), { command: '/bin/zsh', args: ['-lc', 'npx -y ig-orders-mcp'] });
+  assert.deepEqual(claudeServerEntry('/a b/x.env', 'darwin').args, ['-lc', "npx -y ig-orders-mcp 'serve' '/a b/x.env'"]);
 });
 
 console.log(`\n${passed} prove superate.`);
