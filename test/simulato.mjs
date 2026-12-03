@@ -1,14 +1,14 @@
 // Prove senza rete e senza credenziali: IG simulato, nessuna chiamata vera.
 // Esegui con: npm test
 import { spawn } from 'node:child_process';
-import { writeFileSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const server = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
-const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, DEFAULT_CONFIG, _test } =await import(pathToFileURL(server).href);
+const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, parsePL, registroPath, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
 const tmp = mkdtempSync(join(tmpdir(), 'ig-orders-test-'));
 let passed = 0;
 const ok = (name, fn) => Promise.resolve(fn()).then(() => { passed++; console.log('ok  ' + name); });
@@ -40,12 +40,19 @@ globalThis.fetch = async (url, opts) => {
   if (path === '/accounts') return res({ accounts: [{ accountId: 'AAA11', currency: 'EUR', balance: { available: 100 } }, { accountId: 'BBB22', currency: 'EUR' }] });
   if (path === '/markets/EPIC.TEST') return res({ instrument: { epic: 'EPIC.TEST', name: 'Test', expiry: '-', contractSize: '1', currencies: [{ code: 'EUR', isDefault: true }], marginDepositBands: [{ min: 0, max: null, margin: 5 }] }, dealingRules: { minDealSize: { value: 0.1 }, minNormalStopOrLimitDistance: { value: 2, unit: 'POINTS' } }, snapshot: { marketStatus: 'TRADEABLE', bid: 100, offer: 101 } });
   if (path === '/positions' && opts.method === 'GET') return res({ positions: [{ position: { dealId: 'D1', direction: 'BUY', size: 0.04, level: 1.12 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test' } }] });
+  if (path === '/positions/otc' && opts.body && JSON.parse(opts.body).size === 0.7) return res({ dealReference: 'R2' }); // conferma mai pronta
   if (path === '/positions/otc' || path === '/workingorders/otc' || path === '/workingorders/otc/W1') return res({ dealReference: 'R1' });
   if (path === '/workingorders') return res({ workingOrders: [{ workingOrderData: { dealId: 'W1' }, marketData: { instrumentName: 'Test' } }] });
   if (path === '/confirms/R1') return res({ dealStatus: 'ACCEPTED', reason: 'SUCCESS', dealId: 'D1' });
+  if (path.startsWith('/history/transactions?')) return res({ transactions: [
+    { dateUtc: '2026-12-02T10:00:00', instrumentName: 'US 500', transactionType: 'DEAL', size: '+1', profitAndLoss: 'E12.50', currency: 'E', reference: 'T1' },
+    { dateUtc: '2026-12-01T10:00:00', instrumentName: 'Germany 40', transactionType: 'DEAL', size: '-1', profitAndLoss: 'E-20.00', currency: 'E', reference: 'T2' },
+    { dateUtc: '2026-12-01T09:00:00', instrumentName: 'Deposito', transactionType: 'DEPO', profitAndLoss: 'E1,000.00', currency: 'E', reference: 'T3' },
+  ] });
   return { ok: false, status: 404, text: async () => JSON.stringify({ errorCode: 'non simulato ' + path }) };
 };
-_test.setConfig({ env: 'live', base: 'https://api.ig.com/gateway/deal', apiKey: 'k', identifier: 'u', password: 'p', allowed: ['AAA11'], maxSize: 1 });
+_test.setConfig({ path: join(tmp, 'strumenti', '.env'), env: 'live', base: 'https://api.ig.com/gateway/deal', apiKey: 'k', identifier: 'u', password: 'p', allowed: ['AAA11'], maxSize: 1 });
+mkdirSync(join(tmp, 'strumenti'));
 const call = (n, a) => _test.callTool(n, a);
 const sent = p => calls.filter(c => c.path === p && c.method !== 'GET');
 
@@ -88,6 +95,45 @@ await ok('cancellazione ordine pendente', async () => {
   assert.equal(sent('/workingorders/otc/W1').at(-1).method, 'DELETE');
 });
 
+await ok('ordine inviato ma conferma persa: lo dice e non invita a riprovare', async () => {
+  const r = await call('ig_ordine_mercato', { accountId: 'AAA11', epic: 'EPIC.TEST', direction: 'BUY', size: 0.7 });
+  assert.ok(r.isError);
+  assert.match(r.content[0].text, /arrivata a IG \(ref R2\).*prima di riprovare/);
+});
+
+// --- Registro locale: ogni richiesta di scrittura, anche rifiutata, mai le credenziali
+await ok('registro: una riga per ogni scrittura, nessuna per le letture', async () => {
+  const righe = readFileSync(registroPath(), 'utf8').trim().split('\n');
+  // Prove sopra: mercato ok, 4 mercato rifiutati, 2 pendenti (1 rifiutato), 2 chiusure (1 rifiutata), 1 cancellazione, 1 conferma persa
+  assert.equal(righe.length, 11, righe.join('\n'));
+  assert.match(righe[0], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| live \| ig_ordine_mercato \| \{"accountId":"AAA11".*\| ACCEPTED SUCCESS dealId D1 ref R1$/);
+  assert.match(righe[2], /ERRORE Size oltre il limite/);
+  assert.match(righe[10], /\| ERRORE .* \| inviato a IG, ref R2$/);
+  assert.ok(!/password|"[up]"/i.test(righe.join('\n')), 'nel registro non devono finire credenziali');
+  await call('ig_conti', {});
+  assert.equal(readFileSync(registroPath(), 'utf8').trim().split('\n').length, 11);
+});
+
+// --- Storico: parametri della richiesta e totali separati per tipo
+await ok('risultato IG in numero', () => {
+  assert.deepEqual(['E12.50', 'E-20.00', '€1,234.56', '-€5', '12,5', '', null, '-'].map(parsePL), [12.5, -20, 1234.56, -5, 12.5, null, null, null]);
+});
+await ok('storico: richiesta e totali', async () => {
+  const r = await call('ig_storico', { accountId: 'AAA11', giorni: 500 });
+  assert.ok(!r.isError, r.content[0].text);
+  const c = calls.at(-1);
+  assert.equal(c.version, '2');
+  assert.equal(c.account, 'AAA11');
+  const q = new URLSearchParams(c.path.split('?')[1]);
+  assert.equal(q.get('type'), 'ALL_DEAL');
+  assert.equal(q.get('pageSize'), '0');
+  assert.equal(Math.round((new Date(q.get('to')) - new Date(q.get('from'))) / 86400000), 90, 'massimo 90 giorni');
+  const out = JSON.parse(r.content[0].text);
+  assert.deepEqual(out.totali, { 'DEAL E': { totale: -7.5, movimenti: 2, positivi: 1, negativi: 1 }, 'DEPO E': { totale: 1000, movimenti: 1, positivi: 1, negativi: 0 } });
+  assert.equal(out.movimenti.length, 3);
+  assert.equal(new URLSearchParams((await call('ig_storico', { tutto: true }), calls.at(-1).path.split('?')[1])).get('type'), 'ALL');
+});
+
 // --- Protocollo MCP su stdio (senza configurazione: nessuna chiamata a IG)
 await ok('protocollo: initialize, tools/list, errore di configurazione', () => new Promise((done, fail) => {
   const p = spawn(process.execPath, [server, '--config', join(tmp, 'assente.env')], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -104,7 +150,7 @@ await ok('protocollo: initialize, tools/list, errore di configurazione', () => n
       const msgs = out.trim().split('\n').map(l => JSON.parse(l));
       const byId = Object.fromEntries(msgs.map(m => [m.id, m]));
       assert.equal(byId[1].result.serverInfo.name, 'ig-orders');
-      assert.equal(byId[2].result.tools.length, 9);
+      assert.equal(byId[2].result.tools.length, 10);
       assert.equal(byId[2].result.tools.filter(t => !t.annotations.readOnlyHint).length, 4);
       assert.ok(byId[3].result.isError && /setup/.test(byId[3].result.content[0].text));
       done();

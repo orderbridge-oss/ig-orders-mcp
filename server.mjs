@@ -15,13 +15,13 @@
 // Le credenziali stanno in un file perche' alcuni client (l'app ChatGPT) non passano le variabili
 // d'ambiente ai server MCP. In modalita' server stdout e' riservato al protocollo: i log vanno su stderr.
 
-import { readFileSync, writeFileSync, mkdirSync, realpathSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 
-const VERSION = '0.1.3';
+const VERSION = '0.1.4';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'setup', 'test', 'claude'];
 export function parseArgs(argv) {
@@ -193,6 +193,15 @@ export function estimateMargin(m, size, price, acc) {
   return out;
 }
 
+// IG scrive il risultato come testo con il simbolo di valuta davanti (es. "E-12.34", "€1,234.56").
+export function parsePL(s) {
+  if (s == null) return null;
+  let t = String(s).replace(/[^0-9.,-]/g, '');
+  t = t.includes('.') && t.includes(',') ? t.replace(/,/g, '') : t.replace(',', '.');
+  const n = Number(t);
+  return /\d/.test(t) && Number.isFinite(n) ? n : null;
+}
+
 function marketSummary(m) {
   const r = m.dealingRules || {}, s = m.snapshot || {}, ins = m.instrument || {};
   return {
@@ -277,6 +286,7 @@ const TOOLS = [
       return {
         ambiente: cfg.env,
         contoPredefinito: session.accountId,
+        registroOperazioni: registroPath(),
         conti: accounts.map(a => ({
           accountId: a.accountId, nome: a.accountName, tipo: a.accountType, valuta: a.currency,
           preferito: a.preferred, stato: a.status,
@@ -372,6 +382,52 @@ const TOOLS = [
     },
   },
   {
+    name: 'ig_storico',
+    title: 'Storico e risultati',
+    description: 'Operazioni chiuse degli ultimi giorni sul conto indicato (o su quello predefinito), con il risultato di ciascuna e i totali. Con tutto=true include anche depositi, prelievi, interessi e costi di finanziamento.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: accountIdProp,
+        giorni: { type: 'number', description: 'Quanti giorni indietro, da 1 a 90 (default 7).' },
+        tutto: { type: 'boolean', description: 'true = anche depositi, prelievi, interessi e costi (default false: solo operazioni).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ accountId, giorni = 7, tutto = false }) => {
+      if (accountId) await resolveAccount(accountId);
+      const days = Math.min(90, Math.max(1, Math.round(Number(giorni) || 7)));
+      const to = new Date(), from = new Date(to.getTime() - days * 86400000);
+      const fmt = d => d.toISOString().slice(0, 19);
+      const q = `type=${tutto ? 'ALL' : 'ALL_DEAL'}&from=${fmt(from)}&to=${fmt(to)}&pageSize=0`;
+      const { transactions = [] } = await ig('GET', '/history/transactions?' + q, { version: '2', accountId });
+      // Totali per tipo di movimento e valuta: non si sommano operazioni e depositi, ne' euro e dollari.
+      const totali = {};
+      for (const t of transactions) {
+        const v = parsePL(t.profitAndLoss);
+        if (v == null) continue;
+        const k = `${t.transactionType || '?'} ${t.currency || ''}`.trim();
+        const s = (totali[k] ||= { totale: 0, movimenti: 0, positivi: 0, negativi: 0 });
+        s.totale = round(s.totale + v); s.movimenti++;
+        if (v > 0) s.positivi++; else if (v < 0) s.negativi++;
+      }
+      const MAX = 50;
+      return {
+        conto: accountId || session.accountId, ambiente: cfg.env,
+        periodo: { da: fmt(from) + 'Z', a: fmt(to) + 'Z' },
+        totali,
+        numeroMovimenti: transactions.length,
+        movimenti: transactions.slice(0, MAX).map(t => ({
+          data: t.dateUtc || t.date, apertaIl: t.openDateUtc ?? null, strumento: t.instrumentName, tipo: t.transactionType,
+          size: t.size, livelloApertura: t.openLevel, livelloChiusura: t.closeLevel,
+          risultato: t.profitAndLoss, valuta: t.currency, riferimento: t.reference,
+        })),
+        ...(transactions.length > MAX ? { nota: `Mostrati i primi ${MAX} movimenti su ${transactions.length}; i totali li comprendono tutti.` } : {}),
+      };
+    },
+  },
+  {
     name: 'ig_ordine_mercato',
     title: 'Ordine a mercato',
     description: 'Apre una posizione a mercato sul conto indicato. Prima mostra all\'utente strumento, direzione, size, stop, target, conto e margine stimato (ig_dettagli_strumento) e chiama questo strumento solo dopo la sua conferma esplicita.',
@@ -380,7 +436,7 @@ const TOOLS = [
       required: ['accountId', 'epic', 'direction', 'size'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async a => {
+    run: async (a, ctx) => {
       const { m, size, cur } = await prepareOrder(a);
       if (m.snapshot?.marketStatus !== 'TRADEABLE') throw new Error('Mercato non negoziabile ora: ' + m.snapshot?.marketStatus);
       const { dealReference } = await ig('POST', '/positions/otc', {
@@ -391,6 +447,7 @@ const TOOLS = [
           stopDistance: a.stopDistance, limitDistance: a.limitDistance,
         },
       });
+      ctx.ref = dealReference;
       log(`ordine a mercato inviato su ${a.accountId}: ${dealReference}`);
       return { conto: a.accountId, ambiente: cfg.env, ...dealResult(await confirmDeal(dealReference, a.accountId), 'MARKET') };
     },
@@ -409,7 +466,7 @@ const TOOLS = [
       required: ['accountId', 'epic', 'direction', 'size', 'type', 'level'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async a => {
+    run: async (a, ctx) => {
       const { m, size, cur } = await prepareOrder(a);
       const level = Number(a.level);
       if (!(level > 0)) throw new Error('Livello di ingresso non valido.');
@@ -429,6 +486,7 @@ const TOOLS = [
           currencyCode: cur?.code, stopDistance: a.stopDistance, limitDistance: a.limitDistance,
         },
       });
+      ctx.ref = dealReference;
       log(`ordine pendente inviato su ${a.accountId}: ${dealReference}`);
       return { conto: a.accountId, ambiente: cfg.env, ...dealResult(await confirmDeal(dealReference, a.accountId), a.type) };
     },
@@ -443,7 +501,7 @@ const TOOLS = [
       required: ['accountId', 'dealId'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async ({ accountId, dealId }) => {
+    run: async ({ accountId, dealId }, ctx) => {
       await resolveAccount(accountId);
       const { positions } = await ig('GET', '/positions', { version: '2', accountId });
       const found = (positions || []).find(x => x.position.dealId === dealId);
@@ -454,6 +512,7 @@ const TOOLS = [
         version: '1', accountId, extraHeaders: { _method: 'DELETE' },
         body: { dealId, direction: p.direction === 'BUY' ? 'SELL' : 'BUY', size: p.size, orderType: 'MARKET' },
       });
+      ctx.ref = dealReference;
       log(`chiusura inviata su ${accountId}: ${dealReference}`);
       return {
         conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
@@ -472,12 +531,13 @@ const TOOLS = [
       required: ['accountId', 'dealId'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async ({ accountId, dealId }) => {
+    run: async ({ accountId, dealId }, ctx) => {
       await resolveAccount(accountId);
       const { workingOrders } = await ig('GET', '/workingorders', { version: '2', accountId });
       const found = (workingOrders || []).find(x => x.workingOrderData.dealId === dealId);
       if (!found) throw new Error(`Nessun ordine pendente con dealId ${dealId} sul conto ${accountId}.`);
       const { dealReference } = await ig('DELETE', '/workingorders/otc/' + encodeURIComponent(dealId), { version: '2', accountId });
+      ctx.ref = dealReference;
       log(`cancellazione inviata su ${accountId}: ${dealReference}`);
       return {
         conto: accountId, ambiente: cfg.env, strumento: found.marketData.instrumentName,
@@ -497,16 +557,40 @@ const HINTS = {
   'error.security.client-suspended': 'IG ha sospeso l\'accesso del profilo (spesso dopo troppi login falliti).',
 };
 
+// Registro locale: una riga per ogni richiesta di scrittura, anche quelle rifiutate dal server o da IG,
+// nella stessa cartella del file di configurazione. Mai credenziali: solo i parametri dell'ordine e l'esito.
+export const registroPath = () => (cfg.path ? join(dirname(cfg.path), 'registro-operazioni.log') : null);
+
+// ref = riferimento restituito da IG all'invio: se c'e', la richiesta e' arrivata a IG anche se poi la conferma e' fallita.
+function registra(name, args, ref, out, err) {
+  const p = registroPath();
+  if (!p) return;
+  const esito = err ? `ERRORE ${err}${ref ? ` | inviato a IG, ref ${ref}` : ''}` : [
+    out.stato, out.motivo,
+    out.dealId && 'dealId ' + out.dealId, (out.dealReference || ref) && 'ref ' + (out.dealReference || ref),
+    out.livello != null && 'livello ' + out.livello,
+    out.risultato != null && `risultato ${out.risultato} ${out.valutaRisultato || ''}`.trim(),
+  ].filter(Boolean).join(' ');
+  const riga = `${new Date().toLocaleString('sv-SE')} | ${cfg.env} | ${name} | ${JSON.stringify(args || {})} | ${esito}\n`;
+  try { appendFileSync(p, riga, 'utf8'); } catch (e) { log('registro non scritto: ' + e.message); }
+}
+
 async function callTool(name, args) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) return { content: [{ type: 'text', text: 'Strumento sconosciuto: ' + name }], isError: true };
   if (cfg.error) return { content: [{ type: 'text', text: cfg.error }], isError: true };
+  const scrive = tool.annotations === WRITE;
+  const ctx = {};
   try {
-    const out = await tool.run(args || {});
+    const out = await tool.run(args || {}, ctx);
+    if (scrive) registra(name, args, ctx.ref, out);
     return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
   } catch (e) {
     const msg = e.message || String(e);
-    const hint = HINTS[msg] || (msg.includes('no access to the relevant exchange')
+    if (scrive) registra(name, args, ctx.ref, null, msg);
+    // Richiesta gia' arrivata a IG ma esito non letto: va detto, altrimenti si rischia di inviarla due volte.
+    const hint = (ctx.ref ? `La richiesta e' arrivata a IG (ref ${ctx.ref}) ma l'esito non e' stato letto: controlla posizioni e ordini pendenti prima di riprovare.` : '')
+      || HINTS[msg] || (msg.includes('no access to the relevant exchange')
       ? 'IG non abilita questo utente API a negoziare su questo mercato: va chiesto a IG.' : '');
     log(`errore in ${name}: ${msg}`);
     return { content: [{ type: 'text', text: `Errore: ${msg}${hint ? '\n' + hint : ''}` }], isError: true };

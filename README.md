@@ -80,6 +80,7 @@ Aggiunge `ig-orders` alla configurazione di Claude senza toccare gli altri serve
 | `ig_dettagli_strumento` | lettura | Prezzi, size minima, stop minimo, margine stimato |
 | `ig_posizioni` | lettura | Posizioni aperte |
 | `ig_ordini_pendenti` | lettura | Ordini limite e stop in attesa |
+| `ig_storico` | lettura | Operazioni chiuse degli ultimi giorni (fino a 90) con risultato e totali; a richiesta anche depositi, prelievi e costi |
 | `ig_ordine_mercato` | scrittura | Apre una posizione a mercato |
 | `ig_ordine_pendente` | scrittura | Inserisce un ordine LIMIT o STOP |
 | `ig_chiudi_posizione` | scrittura | Chiude **una** posizione, per intero |
@@ -96,11 +97,18 @@ Poi prepara un ordine a mercato BUY size 0.1 con stop a 20 punti e target a 40 p
 
 ChatGPT ti mostra il riepilogo e ti chiede conferma prima di inviare.
 
+Per i risultati:
+
+```
+Usa ig-orders e mostrami le operazioni chiuse degli ultimi 30 giorni sul conto ABC12, con il totale.
+```
+
 ## Sicurezza
 
 - **Conferma sempre tu.** Approva le operazioni "una volta", mai "sempre".
 - **Limita i conti e la size** con le due domande facoltative del setup. Il server rifiuta ordini su altri conti o di size maggiore.
 - **Il margine è una stima** calcolata dalle regole IG dello strumento: controlla sempre anche sulla piattaforma IG.
+- **Registro delle operazioni.** Ogni richiesta di ordine, chiusura o cancellazione, anche quelle rifiutate, viene scritta con data, ora ed esito nel file `registro-operazioni.log`, nella stessa cartella del `.env`. Le credenziali non ci finiscono mai. Se un'operazione arriva a IG ma l'esito non torna indietro, il registro e la chat lo dicono con il riferimento IG: controlla le posizioni prima di riprovare.
 - Le credenziali sono salvate **in chiaro** nel file `.env`, sul tuo computer: non condividerlo.
 - Il server non usa mai il browser: se un'operazione fallisce, ChatGPT riporta l'errore e si ferma.
 
