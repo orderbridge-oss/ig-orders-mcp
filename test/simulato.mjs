@@ -39,7 +39,12 @@ globalThis.fetch = async (url, opts) => {
   if (path === '/session') return res({ oauthToken: { access_token: 'a', refresh_token: 'r', expires_in: '1800' }, accountId: 'AAA11' });
   if (path === '/accounts') return res({ accounts: [{ accountId: 'AAA11', currency: 'EUR', balance: { available: 100 } }, { accountId: 'BBB22', currency: 'EUR' }] });
   if (path === '/markets/EPIC.TEST') return res({ instrument: { epic: 'EPIC.TEST', name: 'Test', expiry: '-', contractSize: '1', currencies: [{ code: 'EUR', isDefault: true }], marginDepositBands: [{ min: 0, max: null, margin: 5 }] }, dealingRules: { minDealSize: { value: 0.1 }, minNormalStopOrLimitDistance: { value: 2, unit: 'POINTS' } }, snapshot: { marketStatus: 'TRADEABLE', bid: 100, offer: 101 } });
-  if (path === '/positions' && opts.method === 'GET') return res({ positions: [{ position: { dealId: 'D1', direction: 'BUY', size: 0.04, level: 1.12 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test' } }] });
+  if (path === '/positions' && opts.method === 'GET') return res({ positions: [
+    { position: { dealId: 'D1', direction: 'BUY', size: 0.04, level: 1.12, stopLevel: 1.10, limitLevel: 1.15 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
+    { position: { dealId: 'D2', direction: 'SELL', size: 1, level: 1.14 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
+    { position: { dealId: 'D3', direction: 'BUY', size: 1, level: 1.12, trailingStopDistance: 20 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
+  ] });
+  if (/^\/positions\/otc\/D\d$/.test(path) && opts.method === 'PUT') return res({ dealReference: 'R1' });
   if (path === '/positions/otc' && opts.body && JSON.parse(opts.body).size === 0.7) return res({ dealReference: 'R2' }); // conferma mai pronta
   if (path === '/positions/otc' || path === '/workingorders/otc' || path === '/workingorders/otc/W1') return res({ dealReference: 'R1' });
   if (path === '/workingorders') return res({ workingOrders: [{ workingOrderData: { dealId: 'W1' }, marketData: { instrumentName: 'Test' } }] });
@@ -134,6 +139,39 @@ await ok('storico: richiesta e totali', async () => {
   assert.equal(new URLSearchParams((await call('ig_storico', { tutto: true }), calls.at(-1).path.split('?')[1])).get('type'), 'ALL');
 });
 
+// --- Stop e target su posizioni aperte: quello non indicato resta com'e'
+const put = () => calls.filter(c => c.method === 'PUT');
+await ok('modifica: nuovo stop, target attuale conservato', async () => {
+  const r = await call('ig_modifica_posizione', { accountId: 'AAA11', dealId: 'D1', stopLevel: 1.105 });
+  assert.ok(!r.isError, r.content[0].text);
+  const c = put().at(-1);
+  assert.deepEqual([c.path, c.version, c.account], ['/positions/otc/D1', '2', 'AAA11']);
+  assert.deepEqual(c.body, { stopLevel: 1.105, limitLevel: 1.15, trailingStop: false, guaranteedStop: false });
+  assert.deepEqual(JSON.parse(r.content[0].text).prima, { stop: 1.10, target: 1.15 });
+});
+await ok('modifica: togliere il target, stop attuale conservato', async () => {
+  assert.ok(!(await call('ig_modifica_posizione', { accountId: 'AAA11', dealId: 'D1', rimuoviTarget: true })).isError);
+  assert.deepEqual(put().at(-1).body, { stopLevel: 1.10, limitLevel: null, trailingStop: false, guaranteedStop: false });
+});
+await ok('modifica: stop e target su una SELL senza livelli', async () => {
+  assert.ok(!(await call('ig_modifica_posizione', { accountId: 'AAA11', dealId: 'D2', stopLevel: 1.15, limitLevel: 1.10 })).isError);
+  assert.deepEqual([put().at(-1).body.stopLevel, put().at(-1).body.limitLevel], [1.15, 1.10]);
+});
+await ok('modifica: livelli dal lato sbagliato, trailing, niente da fare: niente invio', async () => {
+  const n = put().length;
+  for (const a of [
+    { dealId: 'D1', stopLevel: 1.14 },          // BUY: stop sopra il bid
+    { dealId: 'D1', limitLevel: 1.12 },         // BUY: target sotto il bid
+    { dealId: 'D2', stopLevel: 1.12 },          // SELL: stop sotto l'offer
+    { dealId: 'D3', stopLevel: 1.11 },          // trailing stop
+    { dealId: 'D1' },                           // nessuna modifica
+    { dealId: 'D1', stopLevel: 1.1, rimuoviStop: true },
+    { dealId: 'ZZZ', stopLevel: 1.1 },
+  ]) assert.ok((await call('ig_modifica_posizione', { accountId: 'AAA11', ...a })).isError, JSON.stringify(a));
+  assert.equal(put().length, n);
+  assert.ok((await call('ig_modifica_posizione', { accountId: 'BBB22', dealId: 'D1', stopLevel: 1.1 })).isError, 'conto non autorizzato');
+});
+
 // --- Protocollo MCP su stdio (senza configurazione: nessuna chiamata a IG)
 await ok('protocollo: initialize, tools/list, errore di configurazione', () => new Promise((done, fail) => {
   const p = spawn(process.execPath, [server, '--config', join(tmp, 'assente.env')], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -150,8 +188,8 @@ await ok('protocollo: initialize, tools/list, errore di configurazione', () => n
       const msgs = out.trim().split('\n').map(l => JSON.parse(l));
       const byId = Object.fromEntries(msgs.map(m => [m.id, m]));
       assert.equal(byId[1].result.serverInfo.name, 'ig-orders');
-      assert.equal(byId[2].result.tools.length, 10);
-      assert.equal(byId[2].result.tools.filter(t => !t.annotations.readOnlyHint).length, 4);
+      assert.equal(byId[2].result.tools.length, 11);
+      assert.equal(byId[2].result.tools.filter(t => !t.annotations.readOnlyHint).length, 5);
       assert.ok(byId[3].result.isError && /setup/.test(byId[3].result.content[0].text));
       done();
     } catch (e) { fail(e); }

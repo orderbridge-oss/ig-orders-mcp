@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 
-const VERSION = '0.1.4';
+const VERSION = '0.1.5';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'setup', 'test', 'claude'];
 export function parseArgs(argv) {
@@ -242,7 +242,7 @@ async function confirmDeal(ref, accountId) {
   }
 }
 
-const OK_LABEL = { MARKET: 'Posizione aperta', LIMIT: 'Ordine pendente inserito', STOP: 'Ordine pendente inserito', CLOSE: 'Posizione chiusa', CANCEL: 'Ordine pendente cancellato' };
+const OK_LABEL = { MARKET: 'Posizione aperta', LIMIT: 'Ordine pendente inserito', STOP: 'Ordine pendente inserito', CLOSE: 'Posizione chiusa', CANCEL: 'Ordine pendente cancellato', AMEND: 'Stop e target aggiornati' };
 
 function dealResult(c, kind) {
   const ok = c.dealStatus === 'ACCEPTED';
@@ -522,6 +522,58 @@ const TOOLS = [
     },
   },
   {
+    name: 'ig_modifica_posizione',
+    title: 'Stop e target di una posizione',
+    description: 'Inserisce, modifica o toglie stop loss e take profit (target) di UNA posizione aperta, indicata dal suo dealId (da ig_posizioni). I livelli sono prezzi, non distanze. Quello che non indichi resta com\'e\'. Prima mostra all\'utente la posizione, i livelli attuali e quelli nuovi, e chiama questo strumento solo dopo la sua conferma esplicita.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: accountIdProp,
+        dealId: { type: 'string', description: 'dealId della posizione, da ig_posizioni.' },
+        stopLevel: { type: 'number', description: 'Nuovo livello di stop loss (prezzo).' },
+        limitLevel: { type: 'number', description: 'Nuovo livello di take profit (prezzo).' },
+        rimuoviStop: { type: 'boolean', description: 'true = toglie lo stop loss attuale.' },
+        rimuoviTarget: { type: 'boolean', description: 'true = toglie il take profit attuale.' },
+      },
+      required: ['accountId', 'dealId'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async ({ accountId, dealId, stopLevel, limitLevel, rimuoviStop, rimuoviTarget }, ctx) => {
+      await resolveAccount(accountId);
+      if (stopLevel != null && rimuoviStop) throw new Error('Indica un nuovo stop oppure rimuoviStop, non entrambi.');
+      if (limitLevel != null && rimuoviTarget) throw new Error('Indica un nuovo target oppure rimuoviTarget, non entrambi.');
+      if (stopLevel == null && limitLevel == null && !rimuoviStop && !rimuoviTarget) throw new Error('Nessuna modifica indicata.');
+      const { positions } = await ig('GET', '/positions', { version: '2', accountId });
+      const found = (positions || []).find(x => x.position.dealId === dealId);
+      if (!found) throw new Error(`Nessuna posizione aperta con dealId ${dealId} sul conto ${accountId}.`);
+      const { position: p, market: m } = found;
+      if (p.trailingStopDistance) throw new Error('La posizione ha un trailing stop: modificalo dalla piattaforma IG.');
+      // IG sostituisce entrambi i livelli: quello non indicato si riporta uguale, altrimenti verrebbe cancellato.
+      const stop = rimuoviStop ? null : stopLevel != null ? Number(stopLevel) : p.stopLevel ?? null;
+      const limit = rimuoviTarget ? null : limitLevel != null ? Number(limitLevel) : p.limitLevel ?? null;
+      for (const [label, v] of [['stop', stop], ['target', limit]]) if (v != null && !(v > 0)) throw new Error(`Livello di ${label} non valido.`);
+      // Una posizione BUY si chiude al bid: stop sotto, target sopra. SELL si chiude all'offer: al contrario.
+      const buy = p.direction === 'BUY';
+      const ref = Number(buy ? m.bid : m.offer);
+      if (ref > 0) {
+        if (stopLevel != null && (buy ? stop >= ref : stop <= ref)) throw new Error(`Per una posizione ${p.direction} lo stop va ${buy ? 'sotto' : 'sopra'} il prezzo attuale (${ref}).`);
+        if (limitLevel != null && (buy ? limit <= ref : limit >= ref)) throw new Error(`Per una posizione ${p.direction} il target va ${buy ? 'sopra' : 'sotto'} il prezzo attuale (${ref}).`);
+      }
+      const { dealReference } = await ig('PUT', '/positions/otc/' + encodeURIComponent(dealId), {
+        version: '2', accountId,
+        body: { stopLevel: stop, limitLevel: limit, trailingStop: false, guaranteedStop: !!p.controlledRisk },
+      });
+      ctx.ref = dealReference;
+      log(`modifica stop/target inviata su ${accountId}: ${dealReference}`);
+      return {
+        conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
+        posizione: { direzione: p.direction, size: p.size, livelloApertura: p.level },
+        prima: { stop: p.stopLevel ?? null, target: p.limitLevel ?? null },
+        ...dealResult(await confirmDeal(dealReference, accountId), 'AMEND'),
+      };
+    },
+  },
+  {
     name: 'ig_cancella_ordine',
     title: 'Cancella un ordine pendente',
     description: 'Cancella UN ordine pendente indicato dal suo dealId (da ig_ordini_pendenti). Prima mostra all\'utente i dati dell\'ordine e chiama questo strumento solo dopo la sua conferma esplicita.',
@@ -606,6 +658,7 @@ const INSTRUCTIONS = [
   'Per trovare uno strumento usa sempre ig_cerca_strumento: non inventare mai gli epic.',
   'Prima di un ordine chiama ig_dettagli_strumento con size e conto, mostra all\'utente strumento, epic, conto, direzione, size, stop, target e margine stimato, e procedi solo dopo la sua conferma esplicita.',
   'Chiudi posizioni o cancella ordini solo quando l\'utente lo chiede per una posizione o un ordine preciso, dopo avergliene mostrato i dati: mai piu\' di uno per volta senza una sua richiesta esplicita per ciascuno.',
+  'Per mettere, cambiare o togliere stop e target di una posizione aperta usa ig_modifica_posizione, dopo aver mostrato all\'utente livelli attuali e nuovi e avere la sua conferma.',
   'Opera solo sul conto che l\'utente ha indicato. Se un\'operazione fallisce, riporta l\'errore e fermati: non usare il browser o altre strade.',
 ].join(' ');
 

@@ -83,6 +83,7 @@ Aggiunge `ig-orders` alla configurazione di Claude senza toccare gli altri serve
 | `ig_storico` | lettura | Operazioni chiuse degli ultimi giorni (fino a 90) con risultato e totali; a richiesta anche depositi, prelievi e costi |
 | `ig_ordine_mercato` | scrittura | Apre una posizione a mercato |
 | `ig_ordine_pendente` | scrittura | Inserisce un ordine LIMIT o STOP |
+| `ig_modifica_posizione` | scrittura | Inserisce, cambia o toglie stop loss e take profit di **una** posizione aperta |
 | `ig_chiudi_posizione` | scrittura | Chiude **una** posizione, per intero |
 | `ig_cancella_ordine` | scrittura | Cancella **un** ordine pendente |
 
@@ -96,6 +97,12 @@ Poi prepara un ordine a mercato BUY size 0.1 con stop a 20 punti e target a 40 p
 ```
 
 ChatGPT ti mostra il riepilogo e ti chiede conferma prima di inviare.
+
+Per mettere o spostare stop e target su una posizione già aperta:
+
+```
+Usa ig-orders. Sulla mia posizione US 500 del conto ABC12 metti lo stop a 7300 e il target a 7450.
+```
 
 Per i risultati:
 
