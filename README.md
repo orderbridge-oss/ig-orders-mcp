@@ -81,13 +81,18 @@ Aggiunge `ig-orders` alla configurazione di Claude senza toccare gli altri serve
 | `ig_posizioni` | lettura | Posizioni aperte |
 | `ig_ordini_pendenti` | lettura | Ordini limite e stop in attesa |
 | `ig_storico` | lettura | Operazioni chiuse degli ultimi giorni (fino a 90) con risultato e totali; a richiesta anche depositi, prelievi e costi |
+| `ig_attivita` | lettura | Cronologia di cosa è successo: aperture, chiusure, stop scattati, modifiche, rifiuti (fino a 30 giorni) |
+| `ig_sentiment` | lettura | Percentuale di clienti IG comprati e venduti su uno strumento |
+| `ig_prezzi_storici` | lettura | Candele storiche (da 5 minuti a mensili), fino a 200 |
 | `ig_ordine_mercato` | scrittura | Apre una posizione a mercato |
 | `ig_ordine_pendente` | scrittura | Inserisce un ordine LIMIT o STOP |
+| `ig_modifica_ordine` | scrittura | Cambia livello, stop o target di **un** ordine pendente |
 | `ig_modifica_posizione` | scrittura | Inserisce, cambia o toglie stop loss e take profit di **una** posizione aperta |
-| `ig_chiudi_posizione` | scrittura | Chiude **una** posizione, per intero |
+| `ig_chiudi_posizione` | scrittura | Chiude **una** posizione, per intero o in parte |
+| `ig_chiudi_tutte_posizioni` | scrittura | Chiude tutte le posizioni di **un** conto, in due passaggi: prima l'elenco e un codice valido 2 minuti, poi la chiusura solo con quel codice |
 | `ig_cancella_ordine` | scrittura | Cancella **un** ordine pendente |
 
-Non esistono comandi per chiudere tutto o per chiamate libere all'API.
+Non esistono comandi per chiamate libere all'API. IG limita i prezzi storici a circa 10.000 dati a settimana per chiave API.
 
 Esempio:
 

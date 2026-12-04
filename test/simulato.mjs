@@ -31,6 +31,7 @@ await ok('IG_DEMO=false con BOM e CRLF = live', () => assert.equal(loadConfig(['
 
 // --- IG simulato per gli strumenti
 const calls = [];
+const posExtra = []; // posizioni aggiunte a meta' prova (per "chiudi tutte")
 globalThis.fetch = async (url, opts) => {
   const path = url.replace(/^https:\/\/[^/]+\/gateway\/deal/, '');
   const h = opts.headers;
@@ -38,16 +39,25 @@ globalThis.fetch = async (url, opts) => {
   const res = o => ({ ok: true, status: 200, text: async () => JSON.stringify(o) });
   if (path === '/session') return res({ oauthToken: { access_token: 'a', refresh_token: 'r', expires_in: '1800' }, accountId: 'AAA11' });
   if (path === '/accounts') return res({ accounts: [{ accountId: 'AAA11', currency: 'EUR', balance: { available: 100 } }, { accountId: 'BBB22', currency: 'EUR' }] });
-  if (path === '/markets/EPIC.TEST') return res({ instrument: { epic: 'EPIC.TEST', name: 'Test', expiry: '-', contractSize: '1', currencies: [{ code: 'EUR', isDefault: true }], marginDepositBands: [{ min: 0, max: null, margin: 5 }] }, dealingRules: { minDealSize: { value: 0.1 }, minNormalStopOrLimitDistance: { value: 2, unit: 'POINTS' } }, snapshot: { marketStatus: 'TRADEABLE', bid: 100, offer: 101 } });
+  if (path === '/markets/EPIC.TEST') return res({ instrument: { epic: 'EPIC.TEST', name: 'Test', expiry: '-', contractSize: '1', marketId: 'TEST', currencies: [{ code: 'EUR', isDefault: true }], marginDepositBands: [{ min: 0, max: null, margin: 5 }] }, dealingRules: { minDealSize: { value: 0.1 }, minNormalStopOrLimitDistance: { value: 2, unit: 'POINTS' } }, snapshot: { marketStatus: 'TRADEABLE', bid: 100, offer: 101 } });
   if (path === '/positions' && opts.method === 'GET') return res({ positions: [
     { position: { dealId: 'D1', direction: 'BUY', size: 0.04, level: 1.12, stopLevel: 1.10, limitLevel: 1.15 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
     { position: { dealId: 'D2', direction: 'SELL', size: 1, level: 1.14 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
     { position: { dealId: 'D3', direction: 'BUY', size: 1, level: 1.12, trailingStopDistance: 20 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
+    ...posExtra,
   ] });
+  if (path === '/positions/otc' && h._method === 'DELETE' && JSON.parse(opts.body).dealId === 'D2') return { ok: false, status: 400, text: async () => JSON.stringify({ errorCode: 'error.chiusura.simulata' }) };
   if (/^\/positions\/otc\/D\d$/.test(path) && opts.method === 'PUT') return res({ dealReference: 'R1' });
   if (path === '/positions/otc' && opts.body && JSON.parse(opts.body).size === 0.7) return res({ dealReference: 'R2' }); // conferma mai pronta
   if (path === '/positions/otc' || path === '/workingorders/otc' || path === '/workingorders/otc/W1') return res({ dealReference: 'R1' });
-  if (path === '/workingorders') return res({ workingOrders: [{ workingOrderData: { dealId: 'W1' }, marketData: { instrumentName: 'Test' } }] });
+  if (path === '/workingorders') return res({ workingOrders: [{ workingOrderData: { dealId: 'W1', direction: 'BUY', orderType: 'LIMIT', orderLevel: 90, orderSize: 0.5, timeInForce: 'GOOD_TILL_CANCELLED', stopDistance: 10 }, marketData: { instrumentName: 'Test', bid: 100, offer: 101 } }] });
+  if (path.startsWith('/history/activity?')) return res({ activities: [
+    { date: '2026-12-03T12:14:40', epic: 'EPIC.TEST', dealId: 'D1', channel: 'SYSTEM', type: 'POSITION', status: 'ACCEPTED', description: 'Stop scattato', details: { marketName: 'Test', direction: 'SELL', size: 0.04, level: 1.10, actions: [{ actionType: 'POSITION_CLOSED', affectedDealId: 'D1' }] } },
+  ] });
+  if (path === '/clientsentiment/TEST') return res({ marketId: 'TEST', longPositionPercentage: 62, shortPositionPercentage: 38 });
+  if (path.startsWith('/prices/EPIC.TEST?')) return res({ prices: [
+    { snapshotTimeUTC: '2026-12-02T00:00:00', openPrice: { bid: 100, ask: 101 }, highPrice: { bid: 110, ask: 111 }, lowPrice: { bid: 90, ask: 91 }, closePrice: { bid: 105, ask: 106 }, lastTradedVolume: 1234 },
+  ], metadata: { allowance: { remainingAllowance: 9990, totalAllowance: 10000 } } });
   if (path === '/confirms/R1') return res({ dealStatus: 'ACCEPTED', reason: 'SUCCESS', dealId: 'D1' });
   if (path.startsWith('/history/transactions?')) return res({ transactions: [
     { dateUtc: '2026-12-02T10:00:00', instrumentName: 'US 500', transactionType: 'DEAL', size: '+1', profitAndLoss: 'E12.50', currency: 'E', reference: 'T1' },
@@ -172,6 +182,97 @@ await ok('modifica: livelli dal lato sbagliato, trailing, niente da fare: niente
   assert.ok((await call('ig_modifica_posizione', { accountId: 'BBB22', dealId: 'D1', stopLevel: 1.1 })).isError, 'conto non autorizzato');
 });
 
+// --- Chiusura parziale
+const closes = () => calls.filter(c => c.path === '/positions/otc' && c._method === 'DELETE');
+await ok('chiusura parziale: size indicata', async () => {
+  const r = await call('ig_chiudi_posizione', { accountId: 'AAA11', dealId: 'D1', size: 0.01 });
+  assert.ok(!r.isError, r.content[0].text);
+  assert.equal(closes().at(-1).body.size, 0.01);
+  assert.deepEqual(JSON.parse(r.content[0].text).posizioneChiusa, { direzione: 'BUY', sizeChiusa: 0.01, sizeRimasta: 0.03, livelloApertura: 1.12 });
+});
+await ok('chiusura parziale oltre la size: niente invio', async () => {
+  const n = closes().length;
+  assert.ok((await call('ig_chiudi_posizione', { accountId: 'AAA11', dealId: 'D1', size: 0.05 })).isError);
+  assert.ok((await call('ig_chiudi_posizione', { accountId: 'AAA11', dealId: 'D1', size: 0 })).isError);
+  assert.equal(closes().length, n);
+});
+
+// --- Modifica ordine pendente: quello non indicato resta com'e'
+await ok('modifica ordine: nuovo livello, stop conservato', async () => {
+  const r = await call('ig_modifica_ordine', { accountId: 'AAA11', dealId: 'W1', level: 95, limitDistance: 20 });
+  assert.ok(!r.isError, r.content[0].text);
+  const c = calls.filter(x => x.path === '/workingorders/otc/W1' && x.method === 'PUT').at(-1);
+  assert.equal(c.version, '2');
+  assert.deepEqual(c.body, { level: 95, type: 'LIMIT', timeInForce: 'GOOD_TILL_CANCELLED', guaranteedStop: false, stopDistance: 10, limitDistance: 20 });
+});
+await ok('modifica ordine: togliere lo stop', async () => {
+  assert.ok(!(await call('ig_modifica_ordine', { accountId: 'AAA11', dealId: 'W1', rimuoviStop: true })).isError);
+  const c = calls.filter(x => x.path === '/workingorders/otc/W1' && x.method === 'PUT').at(-1);
+  assert.deepEqual([c.body.level, c.body.stopDistance, c.body.limitDistance], [90, null, null]);
+});
+await ok('modifica ordine: LIMIT BUY sopra il prezzo, niente da fare, dealId sbagliato: niente invio', async () => {
+  const n = calls.filter(x => x.method === 'PUT').length;
+  for (const a of [{ dealId: 'W1', level: 150 }, { dealId: 'W1' }, { dealId: 'W1', stopDistance: -1 }, { dealId: 'ZZZ', level: 95 }]) {
+    assert.ok((await call('ig_modifica_ordine', { accountId: 'AAA11', ...a })).isError, JSON.stringify(a));
+  }
+  assert.equal(calls.filter(x => x.method === 'PUT').length, n);
+});
+
+// --- Letture nuove
+await ok('attivita: richiesta e campi', async () => {
+  const r = await call('ig_attivita', { accountId: 'AAA11', giorni: 99, dealId: 'D1' });
+  assert.ok(!r.isError, r.content[0].text);
+  const c = calls.at(-1);
+  const q = new URLSearchParams(c.path.split('?')[1]);
+  assert.deepEqual([c.version, q.get('detailed'), q.get('dealId')], ['3', 'true', 'D1']);
+  assert.equal(Math.round((new Date(q.get('to')) - new Date(q.get('from'))) / 86400000), 30, 'massimo 30 giorni');
+  const a = JSON.parse(r.content[0].text).attivita[0];
+  assert.deepEqual([a.canale, a.descrizione, a.azioni, a.livello], ['SYSTEM', 'Stop scattato', ['POSITION_CLOSED'], 1.10]);
+});
+await ok('sentiment: dal marketId dello strumento', async () => {
+  const o = JSON.parse((await call('ig_sentiment', { epic: 'EPIC.TEST' })).content[0].text);
+  assert.deepEqual([o.marketId, o.clientiLongPercento, o.clientiShortPercento], ['TEST', 62, 38]);
+});
+await ok('prezzi storici: candele al prezzo medio e limite IG', async () => {
+  const r = await call('ig_prezzi_storici', { epic: 'EPIC.TEST', risoluzione: 'HOUR', candele: 999 });
+  const q = new URLSearchParams(calls.at(-1).path.split('?')[1]);
+  assert.deepEqual([calls.at(-1).version, q.get('resolution'), q.get('max'), q.get('pageSize')], ['3', 'HOUR', '200', '0']);
+  const o = JSON.parse(r.content[0].text);
+  assert.deepEqual(o.candele[0], { data: '2026-12-02T00:00:00', apertura: 100.5, massimo: 110.5, minimo: 90.5, chiusura: 105.5, volume: 1234 });
+  assert.equal(o.datiStoriciRimasti, 9990);
+});
+
+// --- Chiudi tutte: anteprima, codice monouso, posizioni cambiate, un errore non ferma le altre
+const ultimaRiga = () => readFileSync(registroPath(), 'utf8').trim().split('\n').at(-1);
+await ok('chiudi tutte: anteprima senza chiusure', async () => {
+  const n = closes().length;
+  const o = JSON.parse((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11' })).content[0].text);
+  assert.equal(o.anteprima, true);
+  assert.equal(o.numero, 3);
+  assert.match(o.codice, /^\d{6}$/);
+  assert.equal(closes().length, n);
+  assert.match(ultimaRiga(), /ANTEPRIMA 3 posizioni, nessuna chiusura$/);
+});
+await ok('chiudi tutte: codice sbagliato o posizioni cambiate: niente chiusure', async () => {
+  const n = closes().length;
+  assert.match((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11', codice: '000000' })).content[0].text, /non valido o scaduto/);
+  const { codice } = JSON.parse((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11' })).content[0].text);
+  posExtra.push({ position: { dealId: 'D9', direction: 'BUY', size: 1, level: 1 }, market: { instrumentName: 'Nuova' } });
+  assert.match((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11', codice })).content[0].text, /cambiate/);
+  posExtra.length = 0;
+  assert.match((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11', codice })).content[0].text, /non valido o scaduto/, 'il codice e\' monouso');
+  assert.equal(closes().length, n);
+});
+await ok('chiudi tutte: con il codice chiude una per una, e un errore non ferma le altre', async () => {
+  const { codice } = JSON.parse((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11' })).content[0].text);
+  const n = closes().length;
+  const o = JSON.parse((await call('ig_chiudi_tutte_posizioni', { accountId: 'AAA11', codice })).content[0].text);
+  assert.deepEqual(closes().slice(n).map(c => [c.body.dealId, c.body.direction, c.body.size]), [['D1', 'SELL', 0.04], ['D2', 'BUY', 1], ['D3', 'SELL', 1]]);
+  assert.deepEqual([o.chiuse, o.totale, o.esiti[1].esito, o.esiti[1].motivo], [2, 3, 'Errore', 'error.chiusura.simulata']);
+  assert.ok(o.nota);
+  assert.match(ultimaRiga(), /chiuse 2\/3: D1 ACCEPTED .*; D2 Errore error\.chiusura\.simulata; D3 ACCEPTED/);
+});
+
 // --- Protocollo MCP su stdio (senza configurazione: nessuna chiamata a IG)
 await ok('protocollo: initialize, tools/list, errore di configurazione', () => new Promise((done, fail) => {
   const p = spawn(process.execPath, [server, '--config', join(tmp, 'assente.env')], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -188,8 +289,9 @@ await ok('protocollo: initialize, tools/list, errore di configurazione', () => n
       const msgs = out.trim().split('\n').map(l => JSON.parse(l));
       const byId = Object.fromEntries(msgs.map(m => [m.id, m]));
       assert.equal(byId[1].result.serverInfo.name, 'ig-orders');
-      assert.equal(byId[2].result.tools.length, 11);
-      assert.equal(byId[2].result.tools.filter(t => !t.annotations.readOnlyHint).length, 5);
+      assert.equal(byId[2].result.tools.length, 16);
+      assert.equal(byId[2].result.tools.filter(t => !t.annotations.readOnlyHint).length, 7);
+      assert.deepEqual(byId[2].result.tools.filter(t => t.annotations.destructiveHint).map(t => t.name), ['ig_chiudi_tutte_posizioni']);
       assert.ok(byId[3].result.isError && /setup/.test(byId[3].result.content[0].text));
       done();
     } catch (e) { fail(e); }

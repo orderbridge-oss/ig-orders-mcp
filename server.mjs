@@ -20,8 +20,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
+import { randomInt } from 'node:crypto';
 
-const VERSION = '0.1.5';
+const VERSION = '0.2.0';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'setup', 'test', 'claude'];
 export function parseArgs(argv) {
@@ -242,7 +243,7 @@ async function confirmDeal(ref, accountId) {
   }
 }
 
-const OK_LABEL = { MARKET: 'Posizione aperta', LIMIT: 'Ordine pendente inserito', STOP: 'Ordine pendente inserito', CLOSE: 'Posizione chiusa', CANCEL: 'Ordine pendente cancellato', AMEND: 'Stop e target aggiornati' };
+const OK_LABEL = { MARKET: 'Posizione aperta', LIMIT: 'Ordine pendente inserito', STOP: 'Ordine pendente inserito', CLOSE: 'Posizione chiusa', CANCEL: 'Ordine pendente cancellato', AMEND: 'Stop e target aggiornati', AMEND_ORDER: 'Ordine pendente modificato' };
 
 function dealResult(c, kind) {
   const ok = c.dealStatus === 'ACCEPTED';
@@ -255,6 +256,29 @@ function dealResult(c, kind) {
   };
   if (c.profit != null) { out.risultato = c.profit; out.valutaRisultato = c.profitCurrency; }
   return out;
+}
+
+// Codici monouso di "chiudi tutte": codice -> { conto, posizioni viste nell'anteprima, scadenza }.
+const CLOSE_ALL_TTL = 120000;
+const closeAllCodes = new Map();
+
+const getPositions = async accountId => (await ig('GET', '/positions', { version: '2', accountId })).positions || [];
+
+// Chiusura a mercato di una posizione (intera o parziale). IG chiude con un ordine di direzione opposta;
+// DELETE con corpo si invia come POST + _method: DELETE.
+async function closePosition({ position: p, market: m }, accountId, size, ctx) {
+  const qty = size != null ? Number(size) : p.size;
+  const { dealReference } = await ig('POST', '/positions/otc', {
+    version: '1', accountId, extraHeaders: { _method: 'DELETE' },
+    body: { dealId: p.dealId, direction: p.direction === 'BUY' ? 'SELL' : 'BUY', size: qty, orderType: 'MARKET' },
+  });
+  if (ctx) ctx.ref = dealReference;
+  log(`chiusura inviata su ${accountId}: ${dealReference}`);
+  return {
+    strumento: m.instrumentName,
+    posizioneChiusa: { direzione: p.direction, sizeChiusa: qty, sizeRimasta: Number((p.size - qty).toFixed(6)), livelloApertura: p.level },
+    ...dealResult(await confirmDeal(dealReference, accountId), 'CLOSE'),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +452,98 @@ const TOOLS = [
     },
   },
   {
+    name: 'ig_attivita',
+    title: 'Cronologia delle attivita',
+    description: 'Cronologia di cosa e\' successo sul conto negli ultimi giorni: aperture, chiusure, ordini inseriti o eseguiti, stop e target modificati, stop scattati, operazioni rifiutate, con canale (web, API, sistema) e motivo. Utile per capire perche\' una posizione si e\' chiusa. Facoltativo: dealId per seguire una sola operazione.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: accountIdProp,
+        giorni: { type: 'number', description: 'Quanti giorni indietro, da 1 a 30 (default 3).' },
+        dealId: { type: 'string', description: 'Solo le attivita di questa operazione (facoltativo).' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ accountId, giorni = 3, dealId }) => {
+      if (accountId) await resolveAccount(accountId);
+      const days = Math.min(30, Math.max(1, Math.round(Number(giorni) || 3)));
+      const to = new Date(), from = new Date(to.getTime() - days * 86400000);
+      const fmt = d => d.toISOString().slice(0, 19);
+      let q = `from=${fmt(from)}&to=${fmt(to)}&detailed=true&pageSize=100`;
+      if (dealId) q += '&dealId=' + encodeURIComponent(dealId);
+      const { activities = [] } = await ig('GET', '/history/activity?' + q, { version: '3', accountId });
+      return {
+        conto: accountId || session.accountId, ambiente: cfg.env,
+        periodo: { da: fmt(from) + 'Z', a: fmt(to) + 'Z' },
+        numeroAttivita: activities.length,
+        attivita: activities.map(a => {
+          const d = a.details || {};
+          return {
+            data: a.date, tipo: a.type, stato: a.status, canale: a.channel, descrizione: a.description,
+            strumento: d.marketName ?? a.epic, epic: a.epic, dealId: a.dealId,
+            azioni: (d.actions || []).map(x => x.actionType + (x.affectedDealId && x.affectedDealId !== a.dealId ? ' ' + x.affectedDealId : '')),
+            direzione: d.direction ?? null, size: d.size ?? null, livello: d.level ?? null,
+            stop: d.stopLevel ?? null, target: d.limitLevel ?? null,
+          };
+        }),
+        ...(activities.length >= 100 ? { nota: 'Mostrate le ultime 100 attivita: riduci i giorni o indica un dealId per vedere le altre.' } : {}),
+      };
+    },
+  },
+  {
+    name: 'ig_sentiment',
+    title: 'Sentiment dei clienti IG',
+    description: 'Percentuale di clienti IG comprati (long) e venduti (short) su uno strumento. E\' un dato di posizionamento della clientela IG, non un consiglio di investimento.',
+    inputSchema: {
+      type: 'object',
+      properties: { epic: { type: 'string', description: 'Epic IG dello strumento, preso da ig_cerca_strumento.' } },
+      required: ['epic'], additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ epic }) => {
+      const m = await getMarket(epic);
+      const marketId = m.instrument?.marketId;
+      if (!marketId) throw new Error('IG non fornisce il sentiment per questo strumento.');
+      const s = await ig('GET', '/clientsentiment/' + encodeURIComponent(marketId));
+      return {
+        epic, strumento: m.instrument?.name, marketId,
+        clientiLongPercento: s.longPositionPercentage, clientiShortPercento: s.shortPositionPercentage,
+        nota: 'Posizionamento dei clienti IG su questo mercato, non un consiglio di investimento.',
+      };
+    },
+  },
+  {
+    name: 'ig_prezzi_storici',
+    title: 'Prezzi storici',
+    description: 'Candele storiche di uno strumento (apertura, massimo, minimo, chiusura, al prezzo medio tra bid e offer) con la risoluzione scelta. IG limita i dati storici a circa 10.000 punti a settimana per chiave API: chiedi solo le candele che servono.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        epic: { type: 'string', description: 'Epic IG dello strumento, preso da ig_cerca_strumento.' },
+        risoluzione: { type: 'string', enum: ['MINUTE_5', 'MINUTE_15', 'MINUTE_30', 'HOUR', 'HOUR_4', 'DAY', 'WEEK', 'MONTH'], description: 'Durata di ogni candela (default DAY).' },
+        candele: { type: 'number', description: 'Quante candele, le piu\' recenti, da 1 a 200 (default 30).' },
+      },
+      required: ['epic'], additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ epic, risoluzione = 'DAY', candele = 30 }) => {
+      const n = Math.min(200, Math.max(1, Math.round(Number(candele) || 30)));
+      const r = await ig('GET', `/prices/${encodeURIComponent(epic)}?resolution=${encodeURIComponent(risoluzione)}&max=${n}&pageSize=0`, { version: '3' });
+      const mid = p => (p?.bid != null && p?.ask != null ? Number(((p.bid + p.ask) / 2).toFixed(6)) : p?.lastTraded ?? p?.bid ?? p?.ask ?? null);
+      const allowance = r.metadata?.allowance;
+      return {
+        epic, risoluzione,
+        candele: (r.prices || []).map(p => ({
+          data: p.snapshotTimeUTC || p.snapshotTime,
+          apertura: mid(p.openPrice), massimo: mid(p.highPrice), minimo: mid(p.lowPrice), chiusura: mid(p.closePrice),
+          volume: p.lastTradedVolume ?? null,
+        })),
+        ...(allowance ? { datiStoriciRimasti: allowance.remainingAllowance, datiStoriciTotali: allowance.totalAllowance } : {}),
+      };
+    },
+  },
+  {
     name: 'ig_ordine_mercato',
     title: 'Ordine a mercato',
     description: 'Apre una posizione a mercato sul conto indicato. Prima mostra all\'utente strumento, direzione, size, stop, target, conto e margine stimato (ig_dettagli_strumento) e chiama questo strumento solo dopo la sua conferma esplicita.',
@@ -494,30 +610,84 @@ const TOOLS = [
   {
     name: 'ig_chiudi_posizione',
     title: 'Chiudi una posizione',
-    description: 'Chiude a mercato UNA posizione aperta, per l\'intera size, indicata dal suo dealId (da ig_posizioni). Prima mostra all\'utente strumento, direzione, size e conto della posizione e chiama questo strumento solo dopo la sua conferma esplicita.',
+    description: 'Chiude a mercato UNA posizione aperta indicata dal suo dealId (da ig_posizioni): per intero, oppure solo in parte se indichi size. Prima mostra all\'utente strumento, direzione, size da chiudere e conto e chiama questo strumento solo dopo la sua conferma esplicita.',
     inputSchema: {
       type: 'object',
-      properties: { accountId: accountIdProp, dealId: { type: 'string', description: 'dealId della posizione, da ig_posizioni.' } },
+      properties: {
+        accountId: accountIdProp,
+        dealId: { type: 'string', description: 'dealId della posizione, da ig_posizioni.' },
+        size: { type: 'number', description: 'Contratti da chiudere, per una chiusura parziale (facoltativo: senza, chiude tutto).' },
+      },
       required: ['accountId', 'dealId'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async ({ accountId, dealId }, ctx) => {
+    run: async ({ accountId, dealId, size }, ctx) => {
       await resolveAccount(accountId);
-      const { positions } = await ig('GET', '/positions', { version: '2', accountId });
-      const found = (positions || []).find(x => x.position.dealId === dealId);
+      const found = (await getPositions(accountId)).find(x => x.position.dealId === dealId);
       if (!found) throw new Error(`Nessuna posizione aperta con dealId ${dealId} sul conto ${accountId}.`);
-      const { position: p, market: m } = found;
-      // IG chiude con un ordine di direzione opposta; DELETE con corpo si invia come POST + _method: DELETE.
-      const { dealReference } = await ig('POST', '/positions/otc', {
-        version: '1', accountId, extraHeaders: { _method: 'DELETE' },
-        body: { dealId, direction: p.direction === 'BUY' ? 'SELL' : 'BUY', size: p.size, orderType: 'MARKET' },
-      });
-      ctx.ref = dealReference;
-      log(`chiusura inviata su ${accountId}: ${dealReference}`);
+      if (size != null && !(Number(size) > 0 && Number(size) <= found.position.size)) {
+        throw new Error(`Size da chiudere non valida: deve essere maggiore di zero e al massimo ${found.position.size}.`);
+      }
+      return { conto: accountId, ambiente: cfg.env, ...(await closePosition(found, accountId, size, ctx)) };
+    },
+  },
+  {
+    name: 'ig_chiudi_tutte_posizioni',
+    title: 'Chiudi tutte le posizioni di un conto',
+    description: 'Chiude a mercato TUTTE le posizioni aperte di UN conto, in due passaggi. Primo passaggio, senza codice: non chiude niente, restituisce l\'elenco delle posizioni e un codice valido 2 minuti. Mostra l\'elenco all\'utente e chiedigli una conferma esplicita. Secondo passaggio, solo dopo la sua conferma: richiama con lo stesso conto e il codice. Da usare solo se l\'utente chiede esplicitamente di chiudere tutte le posizioni.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: accountIdProp,
+        codice: { type: 'string', description: 'Codice ricevuto dal primo passaggio. Senza codice: solo anteprima, nessuna chiusura.' },
+      },
+      required: ['accountId'], additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    run: async ({ accountId, codice }) => {
+      await resolveAccount(accountId);
+      const positions = await getPositions(accountId);
+      if (!positions.length) throw new Error(`Nessuna posizione aperta sul conto ${accountId}.`);
+      const ids = positions.map(x => x.position.dealId).sort().join(',');
+      if (!codice) {
+        for (const [k, v] of closeAllCodes) if (v.exp < Date.now()) closeAllCodes.delete(k);
+        const code = String(randomInt(100000, 1000000));
+        closeAllCodes.set(code, { accountId, ids, exp: Date.now() + CLOSE_ALL_TTL });
+        return {
+          anteprima: true, conto: accountId, ambiente: cfg.env, numero: positions.length,
+          posizioniDaChiudere: positions.map(({ position: p, market: m }) => ({
+            dealId: p.dealId, strumento: m.instrumentName, direzione: p.direction, size: p.size, livelloApertura: p.level, bid: m.bid, offer: m.offer,
+          })),
+          codice: code, scadeTraSecondi: CLOSE_ALL_TTL / 1000,
+          istruzioni: 'Nessuna posizione e\' stata chiusa. Mostra l\'elenco all\'utente e richiama con questo codice solo dopo la sua conferma esplicita.',
+        };
+      }
+      const saved = closeAllCodes.get(String(codice));
+      closeAllCodes.delete(String(codice)); // monouso
+      if (!saved || saved.exp < Date.now() || saved.accountId !== accountId) {
+        throw new Error('Codice non valido o scaduto: rifai l\'anteprima senza codice e mostra di nuovo l\'elenco all\'utente.');
+      }
+      if (saved.ids !== ids) throw new Error('Le posizioni aperte sono cambiate dopo l\'anteprima: rifai l\'anteprima e mostra di nuovo l\'elenco all\'utente.');
+      // Una alla volta: IG non ha una chiusura cumulativa. Un errore su una non ferma le altre.
+      const esiti = [];
+      for (const found of positions) {
+        const c = {};
+        try {
+          const r = await closePosition(found, accountId, null, c);
+          // dealId della posizione chiusa (la conferma IG ne riporta un altro) e riferimento dell'invio.
+          esiti.push({ ...r, dealId: found.position.dealId, dealReference: r.dealReference || c.ref });
+        }
+        catch (e) {
+          esiti.push({
+            dealId: found.position.dealId, strumento: found.market.instrumentName, esito: 'Errore', motivo: e.message,
+            ...(c.ref ? { dealReference: c.ref, nota: 'Richiesta arrivata a IG ma esito non letto: controlla con ig_posizioni.' } : {}),
+          });
+        }
+      }
+      const chiuse = esiti.filter(e => e.stato === 'ACCEPTED').length;
       return {
-        conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
-        posizioneChiusa: { direzione: p.direction, size: p.size, livelloApertura: p.level },
-        ...dealResult(await confirmDeal(dealReference, accountId), 'CLOSE'),
+        conto: accountId, ambiente: cfg.env, chiuse, totale: esiti.length, esiti,
+        ...(chiuse < esiti.length ? { nota: 'Non tutte le posizioni sono state chiuse: controlla con ig_posizioni.' } : {}),
       };
     },
   },
@@ -574,6 +744,61 @@ const TOOLS = [
     },
   },
   {
+    name: 'ig_modifica_ordine',
+    title: 'Modifica un ordine pendente',
+    description: 'Modifica UN ordine pendente LIMIT o STOP indicato dal suo dealId (da ig_ordini_pendenti): livello di ingresso, stop e target (in punti di distanza dall\'ingresso, come quando si crea l\'ordine), oppure toglie stop o target. Quello che non indichi resta com\'e\'. Prima mostra all\'utente l\'ordine com\'e\' e come diventa, e chiama questo strumento solo dopo la sua conferma esplicita.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: accountIdProp,
+        dealId: { type: 'string', description: 'dealId dell\'ordine, da ig_ordini_pendenti.' },
+        level: { type: 'number', description: 'Nuovo livello di ingresso.' },
+        stopDistance: { type: 'number', description: 'Nuovo stop in punti di distanza dall\'ingresso.' },
+        limitDistance: { type: 'number', description: 'Nuovo target in punti di distanza dall\'ingresso.' },
+        rimuoviStop: { type: 'boolean', description: 'true = toglie lo stop.' },
+        rimuoviTarget: { type: 'boolean', description: 'true = toglie il target.' },
+      },
+      required: ['accountId', 'dealId'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async ({ accountId, dealId, level, stopDistance, limitDistance, rimuoviStop, rimuoviTarget }, ctx) => {
+      await resolveAccount(accountId);
+      if (stopDistance != null && rimuoviStop) throw new Error('Indica un nuovo stop oppure rimuoviStop, non entrambi.');
+      if (limitDistance != null && rimuoviTarget) throw new Error('Indica un nuovo target oppure rimuoviTarget, non entrambi.');
+      if ([level, stopDistance, limitDistance].every(v => v == null) && !rimuoviStop && !rimuoviTarget) throw new Error('Nessuna modifica indicata.');
+      for (const [label, v] of [['livello', level], ['stop', stopDistance], ['target', limitDistance]]) {
+        if (v != null && !(Number(v) > 0)) throw new Error(`Valore di ${label} non valido.`);
+      }
+      const { workingOrders } = await ig('GET', '/workingorders', { version: '2', accountId });
+      const found = (workingOrders || []).find(x => x.workingOrderData.dealId === dealId);
+      if (!found) throw new Error(`Nessun ordine pendente con dealId ${dealId} sul conto ${accountId}.`);
+      const { workingOrderData: o, marketData: m } = found;
+      const newLevel = level != null ? Number(level) : o.orderLevel;
+      // Stesso controllo dell'inserimento: LIMIT in BUY sotto il prezzo, STOP in BUY sopra; al contrario per SELL.
+      const ref = Number(o.direction === 'BUY' ? m.offer : m.bid);
+      if (level != null && ref > 0) {
+        const wantBelow = (o.orderType === 'LIMIT') === (o.direction === 'BUY');
+        if ((newLevel < ref) !== wantBelow) throw new Error(`Un ordine ${o.orderType} in ${o.direction} va ${wantBelow ? 'sotto' : 'sopra'} il prezzo attuale (${ref}).`);
+      }
+      // IG sostituisce l'ordine intero: si ripassano uguali i valori non indicati.
+      const body = {
+        level: newLevel, type: o.orderType, timeInForce: o.timeInForce, guaranteedStop: !!o.guaranteedStop,
+        stopDistance: rimuoviStop ? null : stopDistance != null ? Number(stopDistance) : o.stopDistance ?? null,
+        limitDistance: rimuoviTarget ? null : limitDistance != null ? Number(limitDistance) : o.limitDistance ?? null,
+      };
+      if (o.timeInForce === 'GOOD_TILL_DATE' && o.goodTillDate) body.goodTillDate = o.goodTillDate;
+      const { dealReference } = await ig('PUT', '/workingorders/otc/' + encodeURIComponent(dealId), { version: '2', accountId, body });
+      ctx.ref = dealReference;
+      log(`modifica ordine pendente inviata su ${accountId}: ${dealReference}`);
+      return {
+        conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
+        prima: { livello: o.orderLevel, stopDistanza: o.stopDistance ?? null, targetDistanza: o.limitDistance ?? null },
+        dopo: { livello: body.level, stopDistanza: body.stopDistance, targetDistanza: body.limitDistance },
+        ...dealResult(await confirmDeal(dealReference, accountId), 'AMEND_ORDER'),
+      };
+    },
+  },
+  {
     name: 'ig_cancella_ordine',
     title: 'Cancella un ordine pendente',
     description: 'Cancella UN ordine pendente indicato dal suo dealId (da ig_ordini_pendenti). Prima mostra all\'utente i dati dell\'ordine e chiama questo strumento solo dopo la sua conferma esplicita.',
@@ -617,7 +842,10 @@ export const registroPath = () => (cfg.path ? join(dirname(cfg.path), 'registro-
 function registra(name, args, ref, out, err) {
   const p = registroPath();
   if (!p) return;
-  const esito = err ? `ERRORE ${err}${ref ? ` | inviato a IG, ref ${ref}` : ''}` : [
+  const esito = err ? `ERRORE ${err}${ref ? ` | inviato a IG, ref ${ref}` : ''}`
+    : out.anteprima ? `ANTEPRIMA ${out.numero} posizioni, nessuna chiusura`
+    : out.esiti ? `chiuse ${out.chiuse}/${out.totale}: ` + out.esiti.map(e => [e.dealId, e.stato || e.esito, e.motivo, e.dealReference && 'ref ' + e.dealReference, e.risultato != null && 'risultato ' + e.risultato].filter(Boolean).join(' ')).join('; ')
+    : [
     out.stato, out.motivo,
     out.dealId && 'dealId ' + out.dealId, (out.dealReference || ref) && 'ref ' + (out.dealReference || ref),
     out.livello != null && 'livello ' + out.livello,
@@ -631,7 +859,7 @@ async function callTool(name, args) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) return { content: [{ type: 'text', text: 'Strumento sconosciuto: ' + name }], isError: true };
   if (cfg.error) return { content: [{ type: 'text', text: cfg.error }], isError: true };
-  const scrive = tool.annotations === WRITE;
+  const scrive = !tool.annotations.readOnlyHint;
   const ctx = {};
   try {
     const out = await tool.run(args || {}, ctx);
@@ -658,7 +886,8 @@ const INSTRUCTIONS = [
   'Per trovare uno strumento usa sempre ig_cerca_strumento: non inventare mai gli epic.',
   'Prima di un ordine chiama ig_dettagli_strumento con size e conto, mostra all\'utente strumento, epic, conto, direzione, size, stop, target e margine stimato, e procedi solo dopo la sua conferma esplicita.',
   'Chiudi posizioni o cancella ordini solo quando l\'utente lo chiede per una posizione o un ordine preciso, dopo avergliene mostrato i dati: mai piu\' di uno per volta senza una sua richiesta esplicita per ciascuno.',
-  'Per mettere, cambiare o togliere stop e target di una posizione aperta usa ig_modifica_posizione, dopo aver mostrato all\'utente livelli attuali e nuovi e avere la sua conferma.',
+  'Per mettere, cambiare o togliere stop e target di una posizione aperta usa ig_modifica_posizione, per un ordine pendente ig_modifica_ordine, dopo aver mostrato all\'utente valori attuali e nuovi e avere la sua conferma.',
+  'Usa ig_chiudi_tutte_posizioni solo se l\'utente chiede esplicitamente di chiudere tutte le posizioni di un conto: prima chiamalo senza codice, mostra l\'elenco, e richiamalo con il codice solo dopo la sua conferma esplicita.',
   'Opera solo sul conto che l\'utente ha indicato. Se un\'operazione fallisce, riporta l\'errore e fermati: non usare il browser o altre strade.',
 ].join(' ');
 
