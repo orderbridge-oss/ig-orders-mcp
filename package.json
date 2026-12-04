@@ -1,6 +1,6 @@
 {
   "name": "ig-orders-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Server MCP locale per consultare il proprio conto IG e inserire ordini da ChatGPT o da un altro client MCP, tramite le API ufficiali di IG.",
   "type": "module",
   "bin": {

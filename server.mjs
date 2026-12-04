@@ -22,7 +22,7 @@ import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 import { randomInt } from 'node:crypto';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'setup', 'test', 'claude'];
 export function parseArgs(argv) {
@@ -214,10 +214,92 @@ function marketSummary(m) {
     valuta: instrumentCurrency(m)?.code ?? null,
     valorePerPunto: ins.valueOfOnePip ?? null,
     dimensioneContratto: ins.contractSize ?? null,
+    stopGarantitoDisponibile: !!ins.controlledRiskAllowed,
+    stopGarantitoDistanzaMinima: r.minControlledRiskStopDistance
+      ? `${r.minControlledRiskStopDistance.value} ${r.minControlledRiskStopDistance.unit}` : null,
+    trailingStopDisponibile: r.trailingStopsPreference === 'AVAILABLE',
+    orari: ins.openingHours?.marketTimes?.length
+      ? ins.openingHours.marketTimes.map(t => `${t.openTime}-${t.closeTime}`)
+      : 'IG non indica orari per questo strumento: vale lo stato attuale (campo stato).',
   };
 }
 
-// Controlli comuni prima di qualsiasi ordine: conto, mercato, size, distanze minime.
+// Punti per unita' di prezzo (EUR/USD: 10000, indici: 1) e decimali del prezzo.
+const pointScale = m => Number(m.snapshot?.scalingFactor) || 1;
+const roundPrice = (x, m) => Number(x.toFixed(Math.min(10, Number(m.snapshot?.decimalPlacesFactor) || 5)));
+const contractSize = m => Number(String(m.instrument?.contractSize || 1).replace(',', '.')) || 1;
+
+// Importo dalla valuta dello strumento a quella del conto (baseExchangeRate: 1 valuta conto = N valuta strumento).
+function toAccountCurrency(amount, m, acc) {
+  const cur = instrumentCurrency(m);
+  if (!acc || !cur) return null;
+  if (acc.currency === cur.code) return amount;
+  const r = Number(cur.baseExchangeRate);
+  return r > 0 ? amount / r : null;
+}
+
+// Guadagno o perdita in corso di una posizione: una BUY si chiuderebbe al bid, una SELL all'offer.
+// Differenza di prezzo x size x dimensione del contratto = importo nella valuta dello strumento, poi nella valuta del conto.
+// Verificato su EUR/USD Mini: 0,04 contratti da 1,08255 a 1,08266 = 0,044 USD = 0,04 EUR, come lo storico IG.
+export function unrealizedPL(p, m, mk, acc) {
+  const close = Number(p.direction === 'BUY' ? m.bid : m.offer);
+  if (!(close > 0)) return null;
+  const diff = p.direction === 'BUY' ? close - p.level : p.level - close;
+  const amount = diff * p.size * contractSize(mk);
+  const conv = toAccountCurrency(amount, mk, acc);
+  return { punti: round(diff * pointScale(mk)), risultato: conv == null ? null : round(conv) };
+}
+
+// Data di scadenza di un ordine pendente: "2026-12-11" (fine giornata) o "2026-12-11T22:00", ora del PC.
+// IG la vuole in UTC nel formato yyyy/MM/dd HH:mm:ss.
+export function parseExpiry(s, now = new Date()) {
+  const txt = String(s).trim();
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(txt) ? txt + 'T23:59' : txt);
+  if (isNaN(d)) throw new Error('Scadenza non valida: usa una data come 2026-12-11 oppure 2026-12-11T22:00.');
+  if (d <= now) throw new Error('La scadenza deve essere nel futuro.');
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}/${p(d.getUTCMonth() + 1)}/${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:00`;
+}
+
+// Stop e target all'apertura, in punti (distanza dall'ingresso) o come prezzo, piu' stop garantito e trailing.
+// entry = prezzo di ingresso previsto (mercato: offer per BUY, bid per SELL; pendente: il suo livello).
+function stopFields(a, m, entry, { trailingAllowed }) {
+  const r = m.dealingRules || {}, scale = pointScale(m), buy = a.direction === 'BUY';
+  const ms = r.minNormalStopOrLimitDistance;
+  const out = {};
+  for (const [label, dKey, lKey, below] of [['stop', 'stopDistance', 'stopLevel', buy], ['target', 'limitDistance', 'limitLevel', !buy]]) {
+    const d = a[dKey], l = a[lKey];
+    const art = label === 'stop' ? 'lo' : 'il';
+    if (d != null && l != null) throw new Error(`Indica ${art} ${label} in punti oppure come prezzo, non entrambi.`);
+    if (d == null && l == null) continue;
+    const v = Number(d ?? l);
+    if (!(v > 0)) throw new Error(`Valore di ${label} non valido.`);
+    let points = v;
+    if (l != null) {
+      if (entry > 0 && (below ? v >= entry : v <= entry)) throw new Error(`Per un ${a.direction} ${art} ${label} va ${below ? 'sotto' : 'sopra'} il prezzo di ingresso (${entry}).`);
+      points = entry > 0 ? Math.abs(entry - v) * scale : Infinity;
+    }
+    if (ms && ms.unit === 'POINTS' && points < ms.value) throw new Error(`${label === 'stop' ? 'Stop' : 'Target'} troppo vicino: minimo ${ms.value} punti dall'ingresso.`);
+    out[l != null ? lKey : dKey] = v;
+  }
+  if (a.stopGarantito) {
+    if (out.stopDistance == null && out.stopLevel == null) throw new Error('Lo stop garantito richiede uno stop.');
+    if (!m.instrument?.controlledRiskAllowed) throw new Error('Questo strumento non ammette lo stop garantito.');
+    out.guaranteedStop = true;
+  } else out.guaranteedStop = false;
+  if (a.trailingStop) {
+    if (!trailingAllowed) throw new Error('Il trailing stop si puo\' mettere solo sugli ordini a mercato.');
+    if (a.stopGarantito) throw new Error('Trailing stop e stop garantito non si possono usare insieme.');
+    if (out.stopDistance == null) throw new Error('Il trailing stop richiede lo stop in punti (stopDistance), non come prezzo.');
+    if (!(Number(a.trailingStopIncrement) > 0)) throw new Error('Il trailing stop richiede trailingStopIncrement: di quanti punti si sposta lo stop.');
+    if (r.trailingStopsPreference && r.trailingStopsPreference !== 'AVAILABLE') throw new Error('Questo strumento non ammette il trailing stop.');
+    out.trailingStop = true;
+    out.trailingStopIncrement = Number(a.trailingStopIncrement);
+  }
+  return out;
+}
+
+// Controlli comuni prima di qualsiasi ordine: conto, mercato, size.
 async function prepareOrder(a) {
   const acc = await resolveAccount(a.accountId);
   const m = await getMarket(a.epic, a.accountId);
@@ -226,12 +308,6 @@ async function prepareOrder(a) {
   if (!(size > 0)) throw new Error('Size non valida.');
   if (r.minDealSize && size < r.minDealSize.value) throw new Error(`Size sotto il minimo dello strumento (${r.minDealSize.value}).`);
   if (cfg.maxSize && size > cfg.maxSize) throw new Error(`Size oltre il limite impostato nel file di configurazione (${cfg.maxSize}).`);
-  const ms = r.minNormalStopOrLimitDistance;
-  for (const [label, v] of [['stop', a.stopDistance], ['target', a.limitDistance]]) {
-    if (v == null) continue;
-    if (!(Number(v) > 0)) throw new Error(`Distanza ${label} non valida.`);
-    if (ms && ms.unit === 'POINTS' && Number(v) < ms.value) throw new Error(`Distanza ${label} sotto il minimo dello strumento (${ms.value} punti).`);
-  }
   return { acc, m, size, cur: instrumentCurrency(m) };
 }
 
@@ -258,9 +334,28 @@ function dealResult(c, kind) {
   return out;
 }
 
-// Codici monouso di "chiudi tutte": codice -> { conto, posizioni viste nell'anteprima, scadenza }.
-const CLOSE_ALL_TTL = 120000;
-const closeAllCodes = new Map();
+// Codici monouso di "chiudi tutte" e "cancella tutti": codice -> { tipo, conto, elementi visti nell'anteprima, scadenza }.
+// Il codice vale una volta, per quel conto e solo se nel frattempo gli elementi non sono cambiati.
+const BULK_TTL = 120000;
+const bulkCodes = new Map();
+
+function issueBulkCode(kind, accountId, ids) {
+  for (const [k, v] of bulkCodes) if (v.exp < Date.now()) bulkCodes.delete(k);
+  const code = String(randomInt(100000, 1000000));
+  bulkCodes.set(code, { kind, accountId, ids, exp: Date.now() + BULK_TTL });
+  return code;
+}
+
+function takeBulkCode(kind, accountId, codice, ids) {
+  const saved = bulkCodes.get(String(codice));
+  bulkCodes.delete(String(codice));
+  if (!saved || saved.kind !== kind || saved.exp < Date.now() || saved.accountId !== accountId) {
+    throw new Error('Codice non valido o scaduto: rifai l\'anteprima senza codice e mostra di nuovo l\'elenco all\'utente.');
+  }
+  if (saved.ids !== ids) throw new Error('L\'elenco e\' cambiato dopo l\'anteprima: rifai l\'anteprima e mostrala di nuovo all\'utente.');
+}
+
+const getWorkingOrders = async accountId => (await ig('GET', '/workingorders', { version: '2', accountId })).workingOrders || [];
 
 const getPositions = async accountId => (await ig('GET', '/positions', { version: '2', accountId })).positions || [];
 
@@ -294,8 +389,11 @@ const orderProps = {
   epic: { type: 'string', description: "Epic IG dello strumento, preso da ig_cerca_strumento. Mai inventarlo." },
   direction: { type: 'string', enum: ['BUY', 'SELL'] },
   size: { type: 'number', description: 'Numero di contratti.' },
-  stopDistance: { type: 'number', description: "Stop in punti di distanza dall'ingresso (facoltativo)." },
-  limitDistance: { type: 'number', description: "Target in punti di distanza dall'ingresso (facoltativo)." },
+  stopDistance: { type: 'number', description: "Stop in punti di distanza dall'ingresso (facoltativo; in alternativa stopLevel)." },
+  stopLevel: { type: 'number', description: 'Stop come prezzo (facoltativo; in alternativa stopDistance).' },
+  limitDistance: { type: 'number', description: "Target in punti di distanza dall'ingresso (facoltativo; in alternativa limitLevel)." },
+  limitLevel: { type: 'number', description: 'Target come prezzo (facoltativo; in alternativa limitDistance).' },
+  stopGarantito: { type: 'boolean', description: 'true = stop garantito (IG lo esegue al livello esatto, a pagamento di un premio). Richiede uno stop.' },
 };
 
 const TOOLS = [
@@ -370,20 +468,86 @@ const TOOLS = [
     },
   },
   {
+    name: 'ig_calcola_size',
+    title: 'Calcolatore di size',
+    description: 'Calcola la size per perdere al massimo un certo importo (nella valuta del conto) se scatta lo stop. Stop in punti dall\'ingresso (stopDistance) oppure come prezzo (stopLevel, con la direzione). Restituisce anche la perdita con la size arrotondata e il margine stimato. Solo calcolo: non inserisce ordini.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        epic: { type: 'string', description: 'Epic IG dello strumento, preso da ig_cerca_strumento.' },
+        accountId: accountIdProp,
+        rischio: { type: 'number', description: 'Perdita massima accettata se scatta lo stop, nella valuta del conto.' },
+        stopDistance: { type: 'number', description: 'Stop in punti di distanza dall\'ingresso.' },
+        stopLevel: { type: 'number', description: 'Stop come prezzo (richiede direction).' },
+        direction: { type: 'string', enum: ['BUY', 'SELL'], description: 'Direzione (default BUY; obbligatoria con stopLevel).' },
+      },
+      required: ['epic', 'accountId', 'rischio'], additionalProperties: false,
+    },
+    annotations: READ,
+    run: async a => {
+      const acc = await resolveAccount(a.accountId);
+      const m = await getMarket(a.epic, a.accountId);
+      const rischio = Number(a.rischio);
+      if (!(rischio > 0)) throw new Error('Il rischio deve essere un importo maggiore di zero.');
+      if ((a.stopDistance == null) === (a.stopLevel == null)) throw new Error('Indica lo stop in punti (stopDistance) oppure come prezzo (stopLevel).');
+      if (a.stopLevel != null && !a.direction) throw new Error('Con lo stop come prezzo indica anche la direzione (BUY o SELL).');
+      const buy = (a.direction || 'BUY') === 'BUY';
+      const entry = Number(buy ? m.snapshot?.offer : m.snapshot?.bid);
+      let points = Number(a.stopDistance);
+      if (a.stopLevel != null) {
+        const l = Number(a.stopLevel);
+        if (!(entry > 0)) throw new Error('Prezzo attuale non disponibile: indica lo stop in punti.');
+        if (buy ? l >= entry : l <= entry) throw new Error(`Per un ${buy ? 'BUY' : 'SELL'} lo stop va ${buy ? 'sotto' : 'sopra'} il prezzo attuale (${entry}).`);
+        points = Math.abs(entry - l) * pointScale(m);
+      }
+      if (!(points > 0)) throw new Error('Distanza dello stop non valida.');
+      const perContratto = toAccountCurrency(points / pointScale(m) * contractSize(m), m, acc);
+      if (!(perContratto > 0)) throw new Error('Non calcolabile: IG non fornisce il cambio tra la valuta dello strumento e quella del conto.');
+      const min = m.dealingRules?.minDealSize?.value;
+      const f = 10 ** Math.max(2, (String(min ?? '').split('.')[1] || '').length);
+      const size = Math.floor((rischio / perContratto) * f + 1e-9) / f; // arrotondata per difetto: mai oltre il rischio
+      const out = {
+        strumento: m.instrument?.name, epic: a.epic, conto: a.accountId, valutaConto: acc.currency,
+        rischioMassimo: rischio, stopPunti: round(points), perditaPerUnContratto: round(perContratto),
+        sizeCalcolata: size, perditaSeScattaLoStop: round(size * perContratto),
+      };
+      if (min && size < min) out.attenzione = `La size calcolata (${size}) e' sotto il minimo dello strumento (${min}): serve uno stop piu' vicino o un rischio maggiore. Con la size minima la perdita sarebbe ${round(min * perContratto)}.`;
+      else if (cfg.maxSize && size > cfg.maxSize) out.attenzione = `La size calcolata supera il limite impostato nel file di configurazione (${cfg.maxSize}).`;
+      const est = size > 0 && entry > 0 ? estimateMargin(m, size, entry, acc) : null;
+      out.margineStimato = est?.margineValutaConto ?? est?.margine ?? null;
+      out.nota = 'Stima ai prezzi attuali. Uno stop normale puo\' essere eseguito a un prezzo peggiore (slippage), uno stop garantito no.';
+      return out;
+    },
+  },
+  {
     name: 'ig_posizioni',
     title: 'Posizioni aperte',
-    description: 'Elenca le posizioni aperte sul conto indicato (o su quello predefinito).',
+    description: 'Elenca le posizioni aperte sul conto indicato (o su quello predefinito), con il guadagno o la perdita in corso stimati nella valuta del conto e il totale.',
     inputSchema: { type: 'object', properties: { accountId: accountIdProp }, additionalProperties: false },
     annotations: READ,
     run: async ({ accountId }) => {
-      if (accountId) await resolveAccount(accountId);
-      const { positions } = await ig('GET', '/positions', { version: '2', accountId });
-      return {
-        posizioni: (positions || []).map(({ position: p, market: m }) => ({
+      const acc = accountId ? await resolveAccount(accountId) : (await getAccounts()).find(x => x.accountId === session.accountId);
+      const positions = await getPositions(accountId);
+      // Regole dello strumento (dimensione contratto, valuta, cambio) una volta per epic.
+      const epics = [...new Set(positions.map(x => x.market.epic))];
+      const mk = Object.fromEntries(await Promise.all(epics.map(async e => [e, await getMarket(e, accountId).catch(() => null)])));
+      let totale = 0, completo = true;
+      const posizioni = positions.map(({ position: p, market: m }) => {
+        const pl = mk[m.epic] ? unrealizedPL(p, m, mk[m.epic], acc) : null;
+        if (pl?.risultato != null) totale += pl.risultato; else completo = false;
+        return {
           dealId: p.dealId, epic: m.epic, nome: m.instrumentName, direzione: p.direction, size: p.size,
-          livello: p.level, stop: p.stopLevel ?? null, target: p.limitLevel ?? null, valuta: p.currency,
+          livello: p.level, stop: p.stopLevel ?? null, target: p.limitLevel ?? null,
+          stopGarantito: !!p.controlledRisk, trailingStop: p.trailingStopDistance ?? null,
           bid: m.bid, offer: m.offer, apertaIl: p.createdDateUTC,
-        })),
+          puntiInCorso: pl?.punti ?? null, risultatoStimato: pl?.risultato ?? null,
+        };
+      });
+      return {
+        conto: acc?.accountId ?? accountId ?? session.accountId, valutaConto: acc?.currency ?? null, posizioni,
+        risultatoTotaleStimato: positions.length ? round(totale) : 0,
+        nota: 'Risultato stimato ai prezzi attuali (bid per le BUY, offer per le SELL), senza costi di finanziamento.'
+          + (completo ? '' : ' Per alcune posizioni non e\' calcolabile e il totale non le comprende.'),
       };
     },
   },
@@ -546,21 +710,27 @@ const TOOLS = [
   {
     name: 'ig_ordine_mercato',
     title: 'Ordine a mercato',
-    description: 'Apre una posizione a mercato sul conto indicato. Prima mostra all\'utente strumento, direzione, size, stop, target, conto e margine stimato (ig_dettagli_strumento) e chiama questo strumento solo dopo la sua conferma esplicita.',
+    description: 'Apre una posizione a mercato sul conto indicato. Stop e target si danno in punti o come prezzo; a richiesta stop garantito o trailing stop. Prima mostra all\'utente strumento, direzione, size, stop, target, conto e margine stimato (ig_dettagli_strumento) e chiama questo strumento solo dopo la sua conferma esplicita.',
     inputSchema: {
-      type: 'object', properties: orderProps,
+      type: 'object',
+      properties: {
+        ...orderProps,
+        trailingStop: { type: 'boolean', description: 'true = trailing stop: lo stop segue il prezzo. Richiede stopDistance e trailingStopIncrement, e i trailing stop attivi nelle preferenze del conto IG.' },
+        trailingStopIncrement: { type: 'number', description: 'Di quanti punti si sposta il trailing stop.' },
+      },
       required: ['accountId', 'epic', 'direction', 'size'], additionalProperties: false,
     },
     annotations: WRITE,
     run: async (a, ctx) => {
       const { m, size, cur } = await prepareOrder(a);
       if (m.snapshot?.marketStatus !== 'TRADEABLE') throw new Error('Mercato non negoziabile ora: ' + m.snapshot?.marketStatus);
+      const entry = Number(a.direction === 'BUY' ? m.snapshot?.offer : m.snapshot?.bid);
+      const stops = stopFields(a, m, entry, { trailingAllowed: true });
       const { dealReference } = await ig('POST', '/positions/otc', {
         version: '2', accountId: a.accountId,
         body: {
           epic: m.instrument.epic, expiry: m.instrument.expiry || '-', direction: a.direction, size,
-          orderType: 'MARKET', guaranteedStop: false, forceOpen: true, currencyCode: cur?.code,
-          stopDistance: a.stopDistance, limitDistance: a.limitDistance,
+          orderType: 'MARKET', forceOpen: true, currencyCode: cur?.code, ...stops,
         },
       });
       ctx.ref = dealReference;
@@ -571,13 +741,14 @@ const TOOLS = [
   {
     name: 'ig_ordine_pendente',
     title: 'Ordine pendente',
-    description: 'Inserisce un ordine pendente LIMIT (ingresso a prezzo migliore) o STOP (ingresso a rottura) valido fino a cancellazione. Prima mostra all\'utente tutti i dati e il margine stimato e chiama questo strumento solo dopo la sua conferma esplicita.',
+    description: 'Inserisce un ordine pendente LIMIT (ingresso a prezzo migliore) o STOP (ingresso a rottura), valido fino a cancellazione oppure fino a una scadenza. Stop e target in punti o come prezzo, a richiesta stop garantito. Prima mostra all\'utente tutti i dati e il margine stimato e chiama questo strumento solo dopo la sua conferma esplicita.',
     inputSchema: {
       type: 'object',
       properties: {
         ...orderProps,
         type: { type: 'string', enum: ['LIMIT', 'STOP'] },
         level: { type: 'number', description: 'Livello di ingresso.' },
+        scadenza: { type: 'string', description: 'Facoltativa: data (2026-12-11, vale fino a fine giornata) o data e ora (2026-12-11T22:00), ora del computer. Senza: valido fino a cancellazione.' },
       },
       required: ['accountId', 'epic', 'direction', 'size', 'type', 'level'], additionalProperties: false,
     },
@@ -594,12 +765,13 @@ const TOOLS = [
           throw new Error(`Un ordine ${a.type} in ${a.direction} va ${wantBelow ? 'sotto' : 'sopra'} il prezzo attuale (${ref}).`);
         }
       }
+      const stops = stopFields(a, m, level, { trailingAllowed: false });
+      const expiry = a.scadenza ? { timeInForce: 'GOOD_TILL_DATE', goodTillDate: parseExpiry(a.scadenza) } : { timeInForce: 'GOOD_TILL_CANCELLED' };
       const { dealReference } = await ig('POST', '/workingorders/otc', {
         version: '2', accountId: a.accountId,
         body: {
           epic: m.instrument.epic, expiry: m.instrument.expiry || '-', direction: a.direction, size, level,
-          type: a.type, timeInForce: 'GOOD_TILL_CANCELLED', guaranteedStop: false, forceOpen: true,
-          currencyCode: cur?.code, stopDistance: a.stopDistance, limitDistance: a.limitDistance,
+          type: a.type, ...expiry, forceOpen: true, currencyCode: cur?.code, ...stops,
         },
       });
       ctx.ref = dealReference;
@@ -650,24 +822,17 @@ const TOOLS = [
       if (!positions.length) throw new Error(`Nessuna posizione aperta sul conto ${accountId}.`);
       const ids = positions.map(x => x.position.dealId).sort().join(',');
       if (!codice) {
-        for (const [k, v] of closeAllCodes) if (v.exp < Date.now()) closeAllCodes.delete(k);
-        const code = String(randomInt(100000, 1000000));
-        closeAllCodes.set(code, { accountId, ids, exp: Date.now() + CLOSE_ALL_TTL });
+        const code = issueBulkCode('posizioni', accountId, ids);
         return {
           anteprima: true, conto: accountId, ambiente: cfg.env, numero: positions.length,
           posizioniDaChiudere: positions.map(({ position: p, market: m }) => ({
             dealId: p.dealId, strumento: m.instrumentName, direzione: p.direction, size: p.size, livelloApertura: p.level, bid: m.bid, offer: m.offer,
           })),
-          codice: code, scadeTraSecondi: CLOSE_ALL_TTL / 1000,
+          codice: code, scadeTraSecondi: BULK_TTL / 1000,
           istruzioni: 'Nessuna posizione e\' stata chiusa. Mostra l\'elenco all\'utente e richiama con questo codice solo dopo la sua conferma esplicita.',
         };
       }
-      const saved = closeAllCodes.get(String(codice));
-      closeAllCodes.delete(String(codice)); // monouso
-      if (!saved || saved.exp < Date.now() || saved.accountId !== accountId) {
-        throw new Error('Codice non valido o scaduto: rifai l\'anteprima senza codice e mostra di nuovo l\'elenco all\'utente.');
-      }
-      if (saved.ids !== ids) throw new Error('Le posizioni aperte sono cambiate dopo l\'anteprima: rifai l\'anteprima e mostra di nuovo l\'elenco all\'utente.');
+      takeBulkCode('posizioni', accountId, codice, ids);
       // Una alla volta: IG non ha una chiusura cumulativa. Un errore su una non ferma le altre.
       const esiti = [];
       for (const found of positions) {
@@ -694,51 +859,75 @@ const TOOLS = [
   {
     name: 'ig_modifica_posizione',
     title: 'Stop e target di una posizione',
-    description: 'Inserisce, modifica o toglie stop loss e take profit (target) di UNA posizione aperta, indicata dal suo dealId (da ig_posizioni). I livelli sono prezzi, non distanze. Quello che non indichi resta com\'e\'. Prima mostra all\'utente la posizione, i livelli attuali e quelli nuovi, e chiama questo strumento solo dopo la sua conferma esplicita.',
+    description: 'Inserisce, modifica o toglie stop loss e take profit (target) di UNA posizione aperta, indicata dal suo dealId (da ig_posizioni). Stop e target come prezzo (stopLevel, limitLevel) o in punti di distanza dal prezzo di apertura (stopDistance, limitDistance). Puo\' anche mettere un trailing stop (trailingStopDistance + trailingStopIncrement, dal prezzo attuale) o toglierlo (rimuoviTrailing: lo stop diventa fisso). Quello che non indichi resta com\'e\'. Prima mostra all\'utente la posizione, i livelli attuali e quelli nuovi, e chiama questo strumento solo dopo la sua conferma esplicita.',
     inputSchema: {
       type: 'object',
       properties: {
         accountId: accountIdProp,
         dealId: { type: 'string', description: 'dealId della posizione, da ig_posizioni.' },
-        stopLevel: { type: 'number', description: 'Nuovo livello di stop loss (prezzo).' },
-        limitLevel: { type: 'number', description: 'Nuovo livello di take profit (prezzo).' },
+        stopLevel: { type: 'number', description: 'Nuovo stop loss come prezzo.' },
+        stopDistance: { type: 'number', description: 'Nuovo stop loss in punti dal prezzo di apertura.' },
+        limitLevel: { type: 'number', description: 'Nuovo take profit come prezzo.' },
+        limitDistance: { type: 'number', description: 'Nuovo take profit in punti dal prezzo di apertura.' },
         rimuoviStop: { type: 'boolean', description: 'true = toglie lo stop loss attuale.' },
         rimuoviTarget: { type: 'boolean', description: 'true = toglie il take profit attuale.' },
+        trailingStopDistance: { type: 'number', description: 'Mette un trailing stop a questi punti dal prezzo attuale. Richiede trailingStopIncrement e i trailing stop attivi nelle preferenze del conto IG.' },
+        trailingStopIncrement: { type: 'number', description: 'Di quanti punti si sposta il trailing stop.' },
+        rimuoviTrailing: { type: 'boolean', description: 'true = toglie il trailing stop: lo stop resta fisso al livello attuale o a quello indicato.' },
       },
       required: ['accountId', 'dealId'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async ({ accountId, dealId, stopLevel, limitLevel, rimuoviStop, rimuoviTarget }, ctx) => {
+    run: async (a, ctx) => {
+      const { accountId, dealId, stopLevel, stopDistance, limitLevel, limitDistance, rimuoviStop, rimuoviTarget, rimuoviTrailing } = a;
       await resolveAccount(accountId);
-      if (stopLevel != null && rimuoviStop) throw new Error('Indica un nuovo stop oppure rimuoviStop, non entrambi.');
-      if (limitLevel != null && rimuoviTarget) throw new Error('Indica un nuovo target oppure rimuoviTarget, non entrambi.');
-      if (stopLevel == null && limitLevel == null && !rimuoviStop && !rimuoviTarget) throw new Error('Nessuna modifica indicata.');
-      const { positions } = await ig('GET', '/positions', { version: '2', accountId });
-      const found = (positions || []).find(x => x.position.dealId === dealId);
+      const count = xs => xs.filter(x => x != null && x !== false).length;
+      if (count([stopLevel, stopDistance, rimuoviStop]) > 1) throw new Error('Per lo stop indica una sola cosa: stopLevel, stopDistance oppure rimuoviStop.');
+      if (count([limitLevel, limitDistance, rimuoviTarget]) > 1) throw new Error('Per il target indica una sola cosa: limitLevel, limitDistance oppure rimuoviTarget.');
+      const wantsTrailing = a.trailingStopDistance != null || a.trailingStopIncrement != null;
+      const stopChange = count([stopLevel, stopDistance, rimuoviStop]) > 0;
+      const limitChange = count([limitLevel, limitDistance, rimuoviTarget]) > 0;
+      if (wantsTrailing && !(Number(a.trailingStopDistance) > 0 && Number(a.trailingStopIncrement) > 0)) throw new Error('Per il trailing stop servono trailingStopDistance e trailingStopIncrement, entrambi maggiori di zero.');
+      if (wantsTrailing && (stopChange || rimuoviTrailing)) throw new Error('Il trailing stop sostituisce lo stop: non indicare anche uno stop o rimuoviTrailing.');
+      if (!stopChange && !limitChange && !wantsTrailing && !rimuoviTrailing) throw new Error('Nessuna modifica indicata.');
+      const found = (await getPositions(accountId)).find(x => x.position.dealId === dealId);
       if (!found) throw new Error(`Nessuna posizione aperta con dealId ${dealId} sul conto ${accountId}.`);
       const { position: p, market: m } = found;
-      if (p.trailingStopDistance) throw new Error('La posizione ha un trailing stop: modificalo dalla piattaforma IG.');
+      const hasTrailing = !!p.trailingStopDistance;
+      if (hasTrailing && stopChange && !rimuoviTrailing) throw new Error('La posizione ha un trailing stop: per cambiare lo stop aggiungi rimuoviTrailing (lo stop diventa fisso).');
+      if (rimuoviTrailing && !hasTrailing) throw new Error('La posizione non ha un trailing stop.');
+      if (wantsTrailing && p.controlledRisk) throw new Error('La posizione ha uno stop garantito: il trailing stop non si puo\' aggiungere.');
+      // Le distanze in punti si convertono in prezzo con la scala dello strumento.
+      const mk = stopDistance != null || limitDistance != null || wantsTrailing ? await getMarket(m.epic, accountId) : null;
+      const buy = p.direction === 'BUY';
+      const fromEntry = (pts, below) => roundPrice(p.level + (below ? -1 : 1) * Number(pts) / pointScale(mk), mk);
       // IG sostituisce entrambi i livelli: quello non indicato si riporta uguale, altrimenti verrebbe cancellato.
-      const stop = rimuoviStop ? null : stopLevel != null ? Number(stopLevel) : p.stopLevel ?? null;
-      const limit = rimuoviTarget ? null : limitLevel != null ? Number(limitLevel) : p.limitLevel ?? null;
+      const stop = rimuoviStop ? null : stopLevel != null ? Number(stopLevel) : stopDistance != null ? fromEntry(stopDistance, buy) : p.stopLevel ?? null;
+      const limit = rimuoviTarget ? null : limitLevel != null ? Number(limitLevel) : limitDistance != null ? fromEntry(limitDistance, !buy) : p.limitLevel ?? null;
       for (const [label, v] of [['stop', stop], ['target', limit]]) if (v != null && !(v > 0)) throw new Error(`Livello di ${label} non valido.`);
       // Una posizione BUY si chiude al bid: stop sotto, target sopra. SELL si chiude all'offer: al contrario.
-      const buy = p.direction === 'BUY';
       const ref = Number(buy ? m.bid : m.offer);
       if (ref > 0) {
-        if (stopLevel != null && (buy ? stop >= ref : stop <= ref)) throw new Error(`Per una posizione ${p.direction} lo stop va ${buy ? 'sotto' : 'sopra'} il prezzo attuale (${ref}).`);
-        if (limitLevel != null && (buy ? limit <= ref : limit >= ref)) throw new Error(`Per una posizione ${p.direction} il target va ${buy ? 'sopra' : 'sotto'} il prezzo attuale (${ref}).`);
+        if (stopChange && stop != null && (buy ? stop >= ref : stop <= ref)) throw new Error(`Per una posizione ${p.direction} lo stop va ${buy ? 'sotto' : 'sopra'} il prezzo attuale (${ref}): risulterebbe ${stop}.`);
+        if (limitChange && limit != null && (buy ? limit <= ref : limit >= ref)) throw new Error(`Per una posizione ${p.direction} il target va ${buy ? 'sopra' : 'sotto'} il prezzo attuale (${ref}): risulterebbe ${limit}.`);
       }
-      const { dealReference } = await ig('PUT', '/positions/otc/' + encodeURIComponent(dealId), {
-        version: '2', accountId,
-        body: { stopLevel: stop, limitLevel: limit, trailingStop: false, guaranteedStop: !!p.controlledRisk },
-      });
+      let body;
+      if (wantsTrailing) {
+        const d = Number(a.trailingStopDistance);
+        body = { stopLevel: roundPrice(ref + (buy ? -1 : 1) * d / pointScale(mk), mk), limitLevel: limit, trailingStop: true, trailingStopDistance: d, trailingStopIncrement: Number(a.trailingStopIncrement), guaranteedStop: false };
+      } else if (hasTrailing && !rimuoviTrailing) {
+        body = { stopLevel: p.stopLevel ?? null, limitLevel: limit, trailingStop: true, trailingStopDistance: p.trailingStopDistance, trailingStopIncrement: p.trailingStep, guaranteedStop: false };
+      } else {
+        body = { stopLevel: stop, limitLevel: limit, trailingStop: false, guaranteedStop: !!p.controlledRisk };
+      }
+      const { dealReference } = await ig('PUT', '/positions/otc/' + encodeURIComponent(dealId), { version: '2', accountId, body });
       ctx.ref = dealReference;
       log(`modifica stop/target inviata su ${accountId}: ${dealReference}`);
       return {
         conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
         posizione: { direzione: p.direction, size: p.size, livelloApertura: p.level },
-        prima: { stop: p.stopLevel ?? null, target: p.limitLevel ?? null },
+        prima: { stop: p.stopLevel ?? null, target: p.limitLevel ?? null, trailingStop: hasTrailing ? p.trailingStopDistance : null },
+        inviato: { stop: body.stopLevel, target: body.limitLevel, trailingStop: body.trailingStop ? body.trailingStopDistance : null },
         ...dealResult(await confirmDeal(dealReference, accountId), 'AMEND'),
       };
     },
@@ -746,7 +935,7 @@ const TOOLS = [
   {
     name: 'ig_modifica_ordine',
     title: 'Modifica un ordine pendente',
-    description: 'Modifica UN ordine pendente LIMIT o STOP indicato dal suo dealId (da ig_ordini_pendenti): livello di ingresso, stop e target (in punti di distanza dall\'ingresso, come quando si crea l\'ordine), oppure toglie stop o target. Quello che non indichi resta com\'e\'. Prima mostra all\'utente l\'ordine com\'e\' e come diventa, e chiama questo strumento solo dopo la sua conferma esplicita.',
+    description: 'Modifica UN ordine pendente LIMIT o STOP indicato dal suo dealId (da ig_ordini_pendenti): livello di ingresso; stop e target in punti dall\'ingresso (stopDistance, limitDistance) o come prezzo (stopLevel, limitLevel), oppure li toglie; scadenza (data o data e ora) o validita\' fino a cancellazione; stop garantito. Quello che non indichi resta com\'e\'. Prima mostra all\'utente l\'ordine com\'e\' e come diventa, e chiama questo strumento solo dopo la sua conferma esplicita.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -754,21 +943,30 @@ const TOOLS = [
         dealId: { type: 'string', description: 'dealId dell\'ordine, da ig_ordini_pendenti.' },
         level: { type: 'number', description: 'Nuovo livello di ingresso.' },
         stopDistance: { type: 'number', description: 'Nuovo stop in punti di distanza dall\'ingresso.' },
+        stopLevel: { type: 'number', description: 'Nuovo stop come prezzo.' },
         limitDistance: { type: 'number', description: 'Nuovo target in punti di distanza dall\'ingresso.' },
+        limitLevel: { type: 'number', description: 'Nuovo target come prezzo.' },
         rimuoviStop: { type: 'boolean', description: 'true = toglie lo stop.' },
         rimuoviTarget: { type: 'boolean', description: 'true = toglie il target.' },
+        scadenza: { type: 'string', description: 'Nuova scadenza: data (2026-12-11, fino a fine giornata) o data e ora (2026-12-11T22:00), ora del computer.' },
+        rimuoviScadenza: { type: 'boolean', description: 'true = valido fino a cancellazione.' },
+        stopGarantito: { type: 'boolean', description: 'true = stop garantito, false = stop normale.' },
       },
       required: ['accountId', 'dealId'], additionalProperties: false,
     },
     annotations: WRITE,
-    run: async ({ accountId, dealId, level, stopDistance, limitDistance, rimuoviStop, rimuoviTarget }, ctx) => {
+    run: async (a, ctx) => {
+      const { accountId, dealId, level, stopDistance, stopLevel, limitDistance, limitLevel, rimuoviStop, rimuoviTarget, scadenza, rimuoviScadenza } = a;
       await resolveAccount(accountId);
-      if (stopDistance != null && rimuoviStop) throw new Error('Indica un nuovo stop oppure rimuoviStop, non entrambi.');
-      if (limitDistance != null && rimuoviTarget) throw new Error('Indica un nuovo target oppure rimuoviTarget, non entrambi.');
-      if ([level, stopDistance, limitDistance].every(v => v == null) && !rimuoviStop && !rimuoviTarget) throw new Error('Nessuna modifica indicata.');
-      for (const [label, v] of [['livello', level], ['stop', stopDistance], ['target', limitDistance]]) {
+      const count = xs => xs.filter(x => x != null && x !== false).length;
+      if (count([stopDistance, stopLevel, rimuoviStop]) > 1) throw new Error('Per lo stop indica una sola cosa: stopDistance, stopLevel oppure rimuoviStop.');
+      if (count([limitDistance, limitLevel, rimuoviTarget]) > 1) throw new Error('Per il target indica una sola cosa: limitDistance, limitLevel oppure rimuoviTarget.');
+      if (scadenza != null && rimuoviScadenza) throw new Error('Indica una scadenza oppure rimuoviScadenza, non entrambi.');
+      if (count([level, stopDistance, stopLevel, limitDistance, limitLevel, rimuoviStop, rimuoviTarget, scadenza, rimuoviScadenza, a.stopGarantito != null ? true : null]) === 0) throw new Error('Nessuna modifica indicata.');
+      for (const [label, v] of [['livello', level], ['stop', stopDistance ?? stopLevel], ['target', limitDistance ?? limitLevel]]) {
         if (v != null && !(Number(v) > 0)) throw new Error(`Valore di ${label} non valido.`);
       }
+      const goodTill = scadenza != null ? parseExpiry(scadenza) : null;
       const { workingOrders } = await ig('GET', '/workingorders', { version: '2', accountId });
       const found = (workingOrders || []).find(x => x.workingOrderData.dealId === dealId);
       if (!found) throw new Error(`Nessun ordine pendente con dealId ${dealId} sul conto ${accountId}.`);
@@ -780,20 +978,30 @@ const TOOLS = [
         const wantBelow = (o.orderType === 'LIMIT') === (o.direction === 'BUY');
         if ((newLevel < ref) !== wantBelow) throw new Error(`Un ordine ${o.orderType} in ${o.direction} va ${wantBelow ? 'sotto' : 'sopra'} il prezzo attuale (${ref}).`);
       }
+      // Stop e target come prezzo: stop dal lato della perdita, target dal lato del guadagno rispetto all'ingresso.
+      const buy = o.direction === 'BUY';
+      if (stopLevel != null && (buy ? stopLevel >= newLevel : stopLevel <= newLevel)) throw new Error(`Per un ${o.direction} lo stop va ${buy ? 'sotto' : 'sopra'} il livello di ingresso (${newLevel}).`);
+      if (limitLevel != null && (buy ? limitLevel <= newLevel : limitLevel >= newLevel)) throw new Error(`Per un ${o.direction} il target va ${buy ? 'sopra' : 'sotto'} il livello di ingresso (${newLevel}).`);
       // IG sostituisce l'ordine intero: si ripassano uguali i valori non indicati.
-      const body = {
-        level: newLevel, type: o.orderType, timeInForce: o.timeInForce, guaranteedStop: !!o.guaranteedStop,
-        stopDistance: rimuoviStop ? null : stopDistance != null ? Number(stopDistance) : o.stopDistance ?? null,
-        limitDistance: rimuoviTarget ? null : limitDistance != null ? Number(limitDistance) : o.limitDistance ?? null,
-      };
-      if (o.timeInForce === 'GOOD_TILL_DATE' && o.goodTillDate) body.goodTillDate = o.goodTillDate;
+      const body = { level: newLevel, type: o.orderType, timeInForce: o.timeInForce };
+      if (rimuoviStop) body.stopDistance = null;
+      else if (stopLevel != null) body.stopLevel = Number(stopLevel);
+      else body.stopDistance = stopDistance != null ? Number(stopDistance) : o.stopDistance ?? null;
+      if (rimuoviTarget) body.limitDistance = null;
+      else if (limitLevel != null) body.limitLevel = Number(limitLevel);
+      else body.limitDistance = limitDistance != null ? Number(limitDistance) : o.limitDistance ?? null;
+      body.guaranteedStop = a.stopGarantito != null ? !!a.stopGarantito : !!o.guaranteedStop;
+      if (body.guaranteedStop && body.stopDistance == null && body.stopLevel == null) throw new Error('Lo stop garantito richiede uno stop.');
+      if (goodTill) { body.timeInForce = 'GOOD_TILL_DATE'; body.goodTillDate = goodTill; }
+      else if (rimuoviScadenza) body.timeInForce = 'GOOD_TILL_CANCELLED';
+      else if (o.timeInForce === 'GOOD_TILL_DATE' && o.goodTillDate) body.goodTillDate = o.goodTillDate;
       const { dealReference } = await ig('PUT', '/workingorders/otc/' + encodeURIComponent(dealId), { version: '2', accountId, body });
       ctx.ref = dealReference;
       log(`modifica ordine pendente inviata su ${accountId}: ${dealReference}`);
       return {
         conto: accountId, ambiente: cfg.env, strumento: m.instrumentName,
-        prima: { livello: o.orderLevel, stopDistanza: o.stopDistance ?? null, targetDistanza: o.limitDistance ?? null },
-        dopo: { livello: body.level, stopDistanza: body.stopDistance, targetDistanza: body.limitDistance },
+        prima: { livello: o.orderLevel, stopDistanza: o.stopDistance ?? null, targetDistanza: o.limitDistance ?? null, validita: o.timeInForce, scadenza: o.goodTillDate ?? null },
+        dopo: { livello: body.level, stop: body.stopLevel ?? body.stopDistance, stopIn: body.stopLevel != null ? 'prezzo' : 'punti', target: body.limitLevel ?? body.limitDistance, targetIn: body.limitLevel != null ? 'prezzo' : 'punti', validita: body.timeInForce, scadenzaUTC: body.goodTillDate ?? null },
         ...dealResult(await confirmDeal(dealReference, accountId), 'AMEND_ORDER'),
       };
     },
@@ -822,6 +1030,108 @@ const TOOLS = [
       };
     },
   },
+  {
+    name: 'ig_cancella_tutti_ordini',
+    title: 'Cancella tutti gli ordini pendenti di un conto',
+    description: 'Cancella TUTTI gli ordini pendenti di UN conto, in due passaggi. Primo passaggio, senza codice: non cancella niente, restituisce l\'elenco e un codice valido 2 minuti. Mostra l\'elenco all\'utente e chiedigli una conferma esplicita. Secondo passaggio, solo dopo la sua conferma: richiama con lo stesso conto e il codice. Da usare solo se l\'utente chiede esplicitamente di cancellare tutti gli ordini pendenti.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: accountIdProp,
+        codice: { type: 'string', description: 'Codice ricevuto dal primo passaggio. Senza codice: solo anteprima, nessuna cancellazione.' },
+      },
+      required: ['accountId'], additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    run: async ({ accountId, codice }) => {
+      await resolveAccount(accountId);
+      const orders = await getWorkingOrders(accountId);
+      if (!orders.length) throw new Error(`Nessun ordine pendente sul conto ${accountId}.`);
+      const ids = orders.map(x => x.workingOrderData.dealId).sort().join(',');
+      if (!codice) {
+        return {
+          anteprima: true, conto: accountId, ambiente: cfg.env, numero: orders.length,
+          ordiniDaCancellare: orders.map(({ workingOrderData: o, marketData: m }) => ({
+            dealId: o.dealId, strumento: m.instrumentName, direzione: o.direction, tipo: o.orderType, size: o.orderSize, livello: o.orderLevel,
+          })),
+          codice: issueBulkCode('ordini', accountId, ids), scadeTraSecondi: BULK_TTL / 1000,
+          istruzioni: 'Nessun ordine e\' stato cancellato. Mostra l\'elenco all\'utente e richiama con questo codice solo dopo la sua conferma esplicita.',
+        };
+      }
+      takeBulkCode('ordini', accountId, codice, ids);
+      const esiti = [];
+      for (const { workingOrderData: o, marketData: m } of orders) {
+        let ref = null;
+        try {
+          ({ dealReference: ref } = await ig('DELETE', '/workingorders/otc/' + encodeURIComponent(o.dealId), { version: '2', accountId }));
+          log(`cancellazione inviata su ${accountId}: ${ref}`);
+          esiti.push({ ...dealResult(await confirmDeal(ref, accountId), 'CANCEL'), dealId: o.dealId, dealReference: ref, strumento: m.instrumentName });
+        } catch (e) {
+          esiti.push({ dealId: o.dealId, strumento: m.instrumentName, esito: 'Errore', motivo: e.message, ...(ref ? { dealReference: ref, nota: 'Richiesta arrivata a IG ma esito non letto: controlla con ig_ordini_pendenti.' } : {}) });
+        }
+      }
+      const cancellati = esiti.filter(e => e.stato === 'ACCEPTED').length;
+      return {
+        conto: accountId, ambiente: cfg.env, cancellati, totale: esiti.length, esiti,
+        ...(cancellati < esiti.length ? { nota: 'Non tutti gli ordini sono stati cancellati: controlla con ig_ordini_pendenti.' } : {}),
+      };
+    },
+  },
+  {
+    name: 'ig_watchlist',
+    title: 'Watchlist',
+    description: 'Senza watchlistId elenca le watchlist dell\'utente, comprese quelle di sistema di IG che fanno da categorie (Indici Principali, FX Principali, Materie Prime Principali, Azioni Principali, Cryptocurrencies...). Con watchlistId mostra gli strumenti della watchlist con prezzi e stato.',
+    inputSchema: {
+      type: 'object',
+      properties: { watchlistId: { type: 'string', description: 'Id della watchlist, da questo stesso strumento senza parametri.' } },
+      additionalProperties: false,
+    },
+    annotations: READ,
+    run: async ({ watchlistId }) => {
+      if (!watchlistId) {
+        const { watchlists = [] } = await ig('GET', '/watchlists');
+        return { watchlist: watchlists.map(w => ({ watchlistId: w.id, nome: w.name, modificabile: !!w.editable, cancellabile: !!w.deleteable, diSistema: !w.editable && !w.deleteable })) };
+      }
+      const { markets = [] } = await ig('GET', '/watchlists/' + encodeURIComponent(watchlistId));
+      return {
+        watchlistId,
+        strumenti: markets.map(m => ({ epic: m.epic, nome: m.instrumentName, tipo: m.instrumentType, stato: m.marketStatus, bid: m.bid, offer: m.offer, variazionePercento: m.percentageChange ?? null })),
+      };
+    },
+  },
+  {
+    name: 'ig_modifica_watchlist',
+    title: 'Crea o modifica una watchlist',
+    description: 'Gestisce le watchlist dell\'utente: azione "crea" (nome ed eventuali epic), "aggiungi" o "togli" (watchlistId ed epic), "cancella" (watchlistId). Le watchlist di sistema di IG non si possono modificare. Non tocca posizioni ne\' ordini.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        azione: { type: 'string', enum: ['crea', 'aggiungi', 'togli', 'cancella'] },
+        watchlistId: { type: 'string', description: 'Id della watchlist (per aggiungi, togli, cancella).' },
+        nome: { type: 'string', description: 'Nome della nuova watchlist (per crea).' },
+        epic: { type: 'string', description: 'Epic dello strumento da aggiungere o togliere, da ig_cerca_strumento.' },
+        epics: { type: 'array', items: { type: 'string' }, description: 'Epic iniziali della nuova watchlist (per crea, facoltativo).' },
+      },
+      required: ['azione'], additionalProperties: false,
+    },
+    annotations: WRITE,
+    run: async ({ azione, watchlistId, nome, epic, epics }) => {
+      const need = (v, what) => { if (!v) throw new Error(`Per "${azione}" serve ${what}.`); };
+      let r;
+      if (azione === 'crea') {
+        need(nome, 'il nome');
+        r = await ig('POST', '/watchlists', { body: { name: nome, epics: epics || [] } });
+        return { esito: 'Watchlist creata', stato: r.status, watchlistId: r.watchlistId, nome,
+          ...(r.status === 'SUCCESS_NOT_ALL_INSTRUMENTS_ADDED' ? { nota: 'Alcuni strumenti non sono stati aggiunti: controlla gli epic.' } : {}) };
+      }
+      need(watchlistId, 'watchlistId');
+      if (azione === 'aggiungi') { need(epic, 'l\'epic'); r = await ig('PUT', '/watchlists/' + encodeURIComponent(watchlistId), { body: { epic } }); }
+      else if (azione === 'togli') { need(epic, 'l\'epic'); r = await ig('DELETE', `/watchlists/${encodeURIComponent(watchlistId)}/${encodeURIComponent(epic)}`); }
+      else if (azione === 'cancella') r = await ig('DELETE', '/watchlists/' + encodeURIComponent(watchlistId));
+      else throw new Error('Azione non valida: usa crea, aggiungi, togli o cancella.');
+      return { esito: { aggiungi: 'Strumento aggiunto', togli: 'Strumento tolto', cancella: 'Watchlist cancellata' }[azione], stato: r.status, watchlistId, ...(epic ? { epic } : {}) };
+    },
+  },
 ];
 
 // Spiegazioni per gli errori IG piu' frequenti, cosi' ChatGPT puo' dire all'utente cosa fare.
@@ -843,8 +1153,8 @@ function registra(name, args, ref, out, err) {
   const p = registroPath();
   if (!p) return;
   const esito = err ? `ERRORE ${err}${ref ? ` | inviato a IG, ref ${ref}` : ''}`
-    : out.anteprima ? `ANTEPRIMA ${out.numero} posizioni, nessuna chiusura`
-    : out.esiti ? `chiuse ${out.chiuse}/${out.totale}: ` + out.esiti.map(e => [e.dealId, e.stato || e.esito, e.motivo, e.dealReference && 'ref ' + e.dealReference, e.risultato != null && 'risultato ' + e.risultato].filter(Boolean).join(' ')).join('; ')
+    : out.anteprima ? (out.ordiniDaCancellare ? `ANTEPRIMA ${out.numero} ordini, nessuna cancellazione` : `ANTEPRIMA ${out.numero} posizioni, nessuna chiusura`)
+    : out.esiti ? (out.cancellati != null ? `cancellati ${out.cancellati}/${out.totale}: ` : `chiuse ${out.chiuse}/${out.totale}: `) + out.esiti.map(e => [e.dealId, e.stato || e.esito, e.motivo, e.dealReference && 'ref ' + e.dealReference, e.risultato != null && 'risultato ' + e.risultato].filter(Boolean).join(' ')).join('; ')
     : [
     out.stato, out.motivo,
     out.dealId && 'dealId ' + out.dealId, (out.dealReference || ref) && 'ref ' + (out.dealReference || ref),
@@ -887,7 +1197,8 @@ const INSTRUCTIONS = [
   'Prima di un ordine chiama ig_dettagli_strumento con size e conto, mostra all\'utente strumento, epic, conto, direzione, size, stop, target e margine stimato, e procedi solo dopo la sua conferma esplicita.',
   'Chiudi posizioni o cancella ordini solo quando l\'utente lo chiede per una posizione o un ordine preciso, dopo avergliene mostrato i dati: mai piu\' di uno per volta senza una sua richiesta esplicita per ciascuno.',
   'Per mettere, cambiare o togliere stop e target di una posizione aperta usa ig_modifica_posizione, per un ordine pendente ig_modifica_ordine, dopo aver mostrato all\'utente valori attuali e nuovi e avere la sua conferma.',
-  'Usa ig_chiudi_tutte_posizioni solo se l\'utente chiede esplicitamente di chiudere tutte le posizioni di un conto: prima chiamalo senza codice, mostra l\'elenco, e richiamalo con il codice solo dopo la sua conferma esplicita.',
+  'Usa ig_chiudi_tutte_posizioni o ig_cancella_tutti_ordini solo se l\'utente chiede esplicitamente di chiudere tutte le posizioni o cancellare tutti gli ordini di un conto: prima chiamalo senza codice, mostra l\'elenco, e richiamalo con il codice solo dopo la sua conferma esplicita.',
+  'Per scegliere la size in base al rischio usa ig_calcola_size; i risultati in corso di ig_posizioni e i calcoli sono stime: dillo all\'utente.',
   'Opera solo sul conto che l\'utente ha indicato. Se un\'operazione fallisce, riporta l\'errore e fermati: non usare il browser o altre strade.',
 ].join(' ');
 
@@ -1068,7 +1379,7 @@ function configureClaude(argv) {
 }
 
 // Solo per le prove automatiche (IG simulato): non usato dal server.
-export const _test = { callTool, setConfig: c => { cfg = c; }, session };
+export const _test = { callTool, setConfig: c => { cfg = c; }, session, ig };
 
 // Avvio diretto o tramite npx/bin (che su Mac e Linux passa da un link simbolico).
 let isMain = false;

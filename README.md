@@ -77,22 +77,28 @@ Aggiunge `ig-orders` alla configurazione di Claude senza toccare gli altri serve
 |---|---|---|
 | `ig_conti` | lettura | Conti, saldo, fondi disponibili, demo o live |
 | `ig_cerca_strumento` | lettura | Cerca uno strumento per nome e trova il codice (epic) |
-| `ig_dettagli_strumento` | lettura | Prezzi, size minima, stop minimo, margine stimato |
-| `ig_posizioni` | lettura | Posizioni aperte |
+| `ig_dettagli_strumento` | lettura | Prezzi, size minima, stop minimo, margine stimato, orari, disponibilità di stop garantito e trailing stop |
+| `ig_calcola_size` | lettura | Calcola la size per perdere al massimo un certo importo se scatta lo stop |
+| `ig_posizioni` | lettura | Posizioni aperte, con guadagno o perdita in corso stimati e totale |
 | `ig_ordini_pendenti` | lettura | Ordini limite e stop in attesa |
 | `ig_storico` | lettura | Operazioni chiuse degli ultimi giorni (fino a 90) con risultato e totali; a richiesta anche depositi, prelievi e costi |
 | `ig_attivita` | lettura | Cronologia di cosa è successo: aperture, chiusure, stop scattati, modifiche, rifiuti (fino a 30 giorni) |
 | `ig_sentiment` | lettura | Percentuale di clienti IG comprati e venduti su uno strumento |
 | `ig_prezzi_storici` | lettura | Candele storiche (da 5 minuti a mensili), fino a 200 |
-| `ig_ordine_mercato` | scrittura | Apre una posizione a mercato |
-| `ig_ordine_pendente` | scrittura | Inserisce un ordine LIMIT o STOP |
-| `ig_modifica_ordine` | scrittura | Cambia livello, stop o target di **un** ordine pendente |
-| `ig_modifica_posizione` | scrittura | Inserisce, cambia o toglie stop loss e take profit di **una** posizione aperta |
+| `ig_watchlist` | lettura | Le tue watchlist e quelle di IG per categoria (indici, forex, materie prime, azioni, cripto), con i prezzi |
+| `ig_ordine_mercato` | scrittura | Apre una posizione a mercato, con stop e target in punti o come prezzo, stop garantito o trailing stop |
+| `ig_ordine_pendente` | scrittura | Inserisce un ordine LIMIT o STOP, valido fino a cancellazione o fino a una scadenza |
+| `ig_modifica_ordine` | scrittura | Cambia livello, stop, target, scadenza o stop garantito di **un** ordine pendente |
+| `ig_modifica_posizione` | scrittura | Inserisce, cambia o toglie stop loss, take profit e trailing stop di **una** posizione aperta |
 | `ig_chiudi_posizione` | scrittura | Chiude **una** posizione, per intero o in parte |
 | `ig_chiudi_tutte_posizioni` | scrittura | Chiude tutte le posizioni di **un** conto, in due passaggi: prima l'elenco e un codice valido 2 minuti, poi la chiusura solo con quel codice |
 | `ig_cancella_ordine` | scrittura | Cancella **un** ordine pendente |
+| `ig_cancella_tutti_ordini` | scrittura | Cancella tutti gli ordini pendenti di **un** conto, con gli stessi due passaggi |
+| `ig_modifica_watchlist` | scrittura | Crea o cancella una watchlist, aggiunge o toglie strumenti |
 
-Non esistono comandi per chiamate libere all'API. IG limita i prezzi storici a circa 10.000 dati a settimana per chiave API.
+Non esistono comandi per chiamate libere all'API. IG limita i prezzi storici a circa 10.000 dati a settimana per chiave API. Guadagni in corso, margine e size calcolata sono **stime** dalle regole IG dello strumento.
+
+Il **trailing stop** funziona solo se è attivo nelle preferenze del tuo conto IG (piattaforma IG → Impostazioni). Se è spento, IG rifiuta l'ordine.
 
 Esempio:
 
@@ -113,6 +119,12 @@ Per i risultati:
 
 ```
 Usa ig-orders e mostrami le operazioni chiuse degli ultimi 30 giorni sul conto ABC12, con il totale.
+```
+
+Per scegliere la size in base al rischio:
+
+```
+Usa ig-orders. Voglio rischiare al massimo 50 euro su EUR/USD con uno stop a 20 punti sul conto ABC12: che size uso?
 ```
 
 ## Sicurezza
