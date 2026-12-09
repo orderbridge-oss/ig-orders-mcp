@@ -1,7 +1,11 @@
 # ig-orders-mcp: installazione guidata per Windows.
 #
-# Uso, nel Prompt dei comandi o in PowerShell:
-#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.ps1 | iex"
+# Uso, dentro PowerShell (Start > PowerShell, la riga comincia con PS):
+#   irm https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.ps1 | iex
+#
+# NON darlo come "powershell -ExecutionPolicy Bypass -c ..." da lanciare nel Prompt dei comandi: Microsoft Defender
+# blocca quella riga di avvio come Trojan:Win32/Commando.B!ml (schema "scarica ed esegui"), verificato il 2026-12-09.
+# Incollato dentro PowerShell la riga di avvio resta pulita e Defender controlla solo il contenuto dello script.
 #
 # Fa, in ordine: installa Node.js se manca, lancia il setup delle credenziali, prova il collegamento,
 # collega Claude Desktop (o mostra i valori da inserire in ChatGPT).

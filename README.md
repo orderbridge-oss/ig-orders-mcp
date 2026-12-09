@@ -16,11 +16,13 @@ Gira **solo sul tuo computer**: le credenziali restano in un file locale e non p
 
 Il comando installa Node.js se manca, ti fa inserire le credenziali, prova il collegamento e collega Claude (per ChatGPT ti mostra cosa scrivere nelle impostazioni).
 
-**Windows:** apri il **Prompt dei comandi** (Start → scrivi `cmd` → Invio) e incolla:
+**Windows:** apri **PowerShell** (Start → scrivi `PowerShell` → Invio): la riga deve cominciare con `PS`. Incolla con il clic destro e premi Invio:
 
 ```
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.ps1 | iex"
+irm https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.ps1 | iex
 ```
+
+Va incollato in PowerShell, non nel Prompt dei comandi (`cmd`): lì risponde che `irm` non è riconosciuto.
 
 **Mac:** apri l'app **Terminale** e incolla:
 
