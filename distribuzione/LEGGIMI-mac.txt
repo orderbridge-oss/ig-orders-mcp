@@ -1,0 +1,36 @@
+ig-orders-mcp - collega Claude o ChatGPT al tuo conto IG
+
+Quale versione hai scaricato? Menu Mela > Informazioni su questo Mac:
+- chip Apple (M1, M2, M3, M4...): ig-orders-mcp-mac-apple-silicon
+- processore Intel: ig-orders-mcp-mac-intel
+
+1. Doppio clic sullo zip: si crea una cartella con dentro il programma ig-orders-mcp.
+
+2. Doppio clic su ig-orders-mcp: si apre il Terminale.
+   La prima volta il Mac lo blocca, perche' il programma non e' firmato a pagamento
+   (e' open source: il codice e' su https://github.com/orderbridge-oss/ig-orders-mcp).
+   Per sbloccarlo: Impostazioni di Sistema > Privacy e sicurezza, scorri in basso,
+   clicca "Apri comunque" accanto a ig-orders-mcp, conferma, poi rifai il doppio clic.
+
+3. Segui le domande nel Terminale:
+   - chiave API di IG (su ig.com: My IG > Impostazioni > API; quella del conto reale
+     e' diversa da quella del demo): si incolla con Cmd+V, compaiono asterischi
+   - USERNAME IG (non l'email) e password: al posto delle lettere compaiono asterischi
+   - poi la prova del collegamento e la scelta dell'app: Claude, ChatGPT o entrambe
+
+4. Chiudi l'app DEL TUTTO (Cmd+Q), riaprila e in una chat nuova scrivi:
+   Usa ig-orders e mostrami i miei conti IG. Se lo strumento ig-orders non c'e', fermati e dimmelo.
+   Quando l'app chiede il permesso di usare uno strumento, scegli "una volta", mai "sempre".
+
+Il programma si copia da solo nella cartella <cartella utente>/ig-orders/bin:
+dopo l'installazione puoi cancellare lo zip e la cartella estratta.
+
+Per aggiornarlo: scarica la versione nuova, chiudi Claude e ChatGPT (Cmd+Q)
+e rifai il doppio clic sul nuovo ig-orders-mcp.
+
+Le credenziali restano solo sul tuo computer, nel file <cartella utente>/ig-orders/.env:
+non mandarle a nessuno e non scriverle mai nella chat.
+
+Software open source fornito "cosi' com'e'", senza garanzie (licenza MIT). Non e' collegato
+ne' approvato da IG e non fornisce consulenza finanziaria. I CFD sono prodotti complessi
+e la maggior parte dei conti retail perde denaro: prova sempre prima su un conto demo.

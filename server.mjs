@@ -4,27 +4,42 @@
 // per riga) e chiama l'API REST di IG con fetch (login v3, ricerca epic, margine stimato, ordini).
 //
 // Uso:
-//   ig-orders-mcp [serve] [file]    avvia il server MCP (lo lancia il client, non l'utente)
+//   ig-orders-mcp                   da una finestra dei comandi (o con doppio clic sul programma compilato):
+//                                   installazione guidata; lanciato da Claude/ChatGPT: server MCP
+//   ig-orders-mcp installa [file]   installazione guidata: credenziali, prova, collegamento all'app
+//   ig-orders-mcp serve [file]      avvia il server MCP (lo lancia il client, non l'utente)
 //   ig-orders-mcp setup [file]      configurazione guidata: chiede le credenziali e salva il file
 //   ig-orders-mcp test [file]       prova il collegamento a IG e mostra i conti
 //   ig-orders-mcp claude [file]     aggiunge il server alla configurazione di Claude Desktop
+//   ig-orders-mcp chatgpt [file]    mostra i valori da inserire nelle impostazioni di ChatGPT
 // [file] = percorso del file di configurazione (default: <cartella utente>/ig-orders/.env).
+// Lo stesso file gira con Node (npx) oppure compilato in un unico eseguibile con Bun (Releases di GitHub):
+// in quel caso la build definisce IG_BUILD e i comandi da mostrare all'utente usano il percorso del programma.
 // Il percorso e' un argomento senza trattini perche' npm/npx intercetta le opzioni --qualcosa
 // come proprie; --file e --config restano accettati quando si lancia il file con node.
 //
 // Le credenziali stanno in un file perche' alcuni client (l'app ChatGPT) non passano le variabili
 // d'ambiente ai server MCP. In modalita' server stdout e' riservato al protocollo: i log vanno su stderr.
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, realpathSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, realpathSync, readdirSync, copyFileSync, chmodSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, basename, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 import { randomInt } from 'node:crypto';
 
-const VERSION = '0.3.1';
+const VERSION = '0.4.0';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
-const COMMANDS = ['serve', 'setup', 'test', 'claude'];
+const COMMANDS = ['serve', 'installa', 'setup', 'test', 'claude', 'chatgpt'];
+// Programma compilato (bun build --compile --define IG_BUILD=...): niente npx, si usa il percorso dell'eseguibile.
+/* global IG_BUILD */
+export const COMPILED = typeof IG_BUILD !== 'undefined';
+// Il comando da mostrare all'utente per rifare un passo, nella forma giusta per come e' stato installato.
+export function selfCmd(sub, file = DEFAULT_CONFIG, compiled = COMPILED, exe = process.execPath) {
+  const base = compiled ? `"${exe}"` : 'npx -y ig-orders-mcp';
+  return `${base} ${sub}${file && file !== DEFAULT_CONFIG ? ` "${file}"` : ''}`;
+}
 export function parseArgs(argv) {
   const rest = argv.slice(2);
   let command = '', file = null, unknown = null;
@@ -37,7 +52,8 @@ export function parseArgs(argv) {
     if (command && !file) { file = a; continue; }
     unknown = unknown || a;
   }
-  return { command: command || 'serve', file: file || DEFAULT_CONFIG, unknown };
+  // explicit: false se non e' stato indicato nessun comando (allora decide chi ci ha lanciato: persona o app).
+  return { command: command || 'serve', explicit: !!command, file: file || DEFAULT_CONFIG, unknown };
 }
 const configPath = argv => parseArgs(argv).file;
 
@@ -51,7 +67,7 @@ export function loadConfig(argv = process.argv) {
   const path = configPath(argv);
   let text;
   try { text = readFileSync(path, 'utf8'); } catch {
-    return { error: `File di configurazione non trovato: ${path}. Crealo con: npx -y ig-orders-mcp setup` };
+    return { error: `File di configurazione non trovato: ${path}. Crealo con: ${selfCmd('setup', path)}`, missing: true };
   }
   const kv = {};
   for (const line of text.replace(/^﻿/, '').split(/\r?\n/)) {
@@ -1333,10 +1349,11 @@ async function handle(msg) {
 // ---------------------------------------------------------------------------
 // Comandi per l'utente: setup guidato e prova del collegamento
 // ---------------------------------------------------------------------------
-async function setup(argv) {
-  const path = configPath(argv);
+// Un solo lettore della tastiera per tutta la sessione: le risposte possono arrivare una alla volta
+// (digitate) o tutte insieme (incollate, o nelle prove automatiche) e si accodano. Se ogni passo
+// aprisse il suo, le risposte gia' arrivate per i passi successivi andrebbero perse.
+function makePrompter() {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  // Le risposte possono arrivare una alla volta (digitate) o tutte insieme (incollate): si accodano.
   const queue = [];
   let waiter = null, closed = false, hidden = false;
   rl.on('line', l => { if (waiter) { const w = waiter; waiter = null; w(l.trim()); } else queue.push(l.trim()); });
@@ -1364,7 +1381,17 @@ async function setup(argv) {
     return new Promise(r => { waiter = r; });
   };
   const askHidden = async q => { hidden = true; const a = await ask(q); hidden = false; process.stdout.write('\n'); return a; };
-  const abort = () => { rl.close(); console.log('\nConfigurazione interrotta: nessun file salvato.'); process.exitCode = 1; };
+  return { ask, askHidden, close: () => rl.close() };
+}
+
+// Setup delle credenziali. Restituisce true se il file e' stato salvato.
+// pr = lettore condiviso (installazione guidata); senza, se ne apre uno e lo si chiude alla fine.
+async function setup(argv, shared = null) {
+  const path = configPath(argv);
+  const pr = shared || makePrompter();
+  const { ask, askHidden } = pr;
+  const done = ok => { if (!shared) pr.close(); return ok; };
+  const abort = () => { console.log('\nConfigurazione interrotta: nessun file salvato.'); process.exitCode = 1; return done(false); };
 
   console.log(`\nConfigurazione di ig-orders-mcp ${VERSION}`);
   console.log('Le credenziali restano solo su questo computer, nel file:\n  ' + path + '\n');
@@ -1383,25 +1410,27 @@ async function setup(argv) {
   const allowed = await ask('Conti su cui permettere ordini, separati da virgola (Invio = tutti): ');
   const maxSize = await ask('Size massima per ordine (Invio = nessun limite): ');
   if ([apiKey, identifier, password, allowed, maxSize].includes(null)) return abort();
-  rl.close();
 
-  if (!apiKey || !identifier || !password) { console.log('\nChiave, username e password sono obbligatori: nessun file salvato.'); process.exitCode = 1; return; }
+  if (!apiKey || !identifier || !password) { console.log('\nChiave, username e password sono obbligatori: nessun file salvato.'); process.exitCode = 1; return done(false); }
   const lines = [`IG_ENV=${env}`, `IG_API_KEY=${apiKey}`, `IG_IDENTIFIER=${identifier}`, `IG_PASSWORD=${password}`];
   if (allowed) lines.push(`IG_ALLOWED_ACCOUNTS=${allowed.replace(/\s+/g, '')}`);
   if (maxSize) lines.push(`IG_MAX_SIZE=${maxSize.replace(',', '.')}`);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, lines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
   console.log('\nConfigurazione salvata in ' + path);
-  console.log('Per provare il collegamento: npx -y ig-orders-mcp test' + (path === DEFAULT_CONFIG ? '' : ` "${path}"`) + '\n');
+  if (!shared) console.log('Per provare il collegamento: ' + selfCmd('test', path) + '\n');
+  return done(true);
 }
 
+// Prova del collegamento: login e conti. Restituisce true se IG ha risposto con i conti.
 async function testConnection(argv) {
   cfg = loadConfig(argv);
-  if (cfg.error) { console.log(cfg.error); process.exitCode = 1; return; }
+  if (cfg.error) { console.log(cfg.error); process.exitCode = 1; return false; }
   console.log(`Ambiente ${cfg.env}, configurazione ${cfg.path}`);
   const r = await callTool('ig_conti', {});
   console.log(r.content[0].text);
-  if (r.isError) process.exitCode = 1;
+  if (r.isError) { process.exitCode = 1; return false; }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,26 +1460,33 @@ export function findClaudeConfigs(env = process.env, home = homedir(), platform 
   return found.filter(exists);
 }
 
-export function claudeServerEntry(file, platform = process.platform) {
+// Come un'app (Claude o ChatGPT) deve avviare il server. exe = percorso del programma compilato, se lo e'.
+export function claudeServerEntry(file, platform = process.platform, exe = COMPILED ? process.execPath : null) {
   const extra = file && file !== DEFAULT_CONFIG ? ['serve', file] : [];
+  // Programma compilato: si avvia direttamente, con il percorso completo (niente Node, niente PATH).
+  if (exe) return { command: exe, args: extra };
   if (platform === 'win32') return { command: 'cmd', args: ['/c', 'npx', '-y', 'ig-orders-mcp', ...extra] };
   // Su Mac le app aperte dal Dock non vedono il PATH di Node: si passa dalla shell di login.
   if (platform === 'darwin') return { command: '/bin/zsh', args: ['-lc', ['npx', '-y', 'ig-orders-mcp', ...extra.map(a => `'${a.replace(/'/g, `'\\''`)}'`)].join(' ')] };
   return { command: 'npx', args: ['-y', 'ig-orders-mcp', ...extra] };
 }
 
-function configureClaude(argv) {
+// Restituisce true se almeno un file di configurazione di Claude e' stato aggiornato.
+function configureClaude(argv, { quiet = false } = {}) {
   const file = configPath(argv);
   if (loadConfig(argv).error) {
-    console.log(`Prima configura le credenziali IG con: npx -y ig-orders-mcp setup${file === DEFAULT_CONFIG ? '' : ` "${file}"`}`);
-    process.exitCode = 1; return;
+    console.log(`Prima configura le credenziali IG con: ${selfCmd('setup', file)}`);
+    process.exitCode = 1; return false;
   }
   const targets = findClaudeConfigs();
   if (!targets.length) {
     console.log('Non trovo la configurazione di Claude Desktop.');
-    console.log('Apri Claude > Impostazioni > Sviluppatore > Modifica configurazione (crea il file), chiudi Claude e rilancia questo comando.');
-    process.exitCode = 1; return;
+    console.log(`Apri Claude > Impostazioni > Sviluppatore > Modifica configurazione (crea il file), chiudi Claude e rilancia: ${selfCmd('claude', file)}`);
+    process.exitCode = 1; return false;
   }
+  const exe = appExe();
+  if (COMPILED && !exe) return false;
+  let ok = false;
   for (const t of targets) {
     let data = {};
     const text = readFileSync(t, 'utf8').replace(/^﻿/, '');
@@ -1464,27 +1500,122 @@ function configureClaude(argv) {
     const backup = `${t}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
     writeFileSync(backup, text, 'utf8');
     data.mcpServers = data.mcpServers && typeof data.mcpServers === 'object' ? data.mcpServers : {};
-    data.mcpServers['ig-orders'] = claudeServerEntry(file);
+    data.mcpServers['ig-orders'] = claudeServerEntry(file, process.platform, exe);
     writeFileSync(t, JSON.stringify(data, null, 2) + '\n', 'utf8');
     console.log(`Claude Desktop configurato: ${t}`);
     console.log(`Copia di sicurezza del file precedente: ${backup}`);
+    ok = true;
   }
-  if (!process.exitCode) console.log('\nOra chiudi Claude del tutto (anche dall\'icona vicino all\'orologio), riaprilo e scrivi:\n  Usa ig-orders e mostrami i miei conti IG\n');
+  if (ok && !quiet) console.log(`\nOra chiudi Claude del tutto (${QUIT_HINT}), riaprilo e in una chat nuova scrivi:\n  ${PROVA}\n`);
+  return ok;
+}
+
+const QUIT_HINT = process.platform === 'darwin' ? 'Cmd+Q' : 'anche dall\'icona vicino all\'orologio: clic destro > Esci';
+// Frase di prova: se l'app non ha lo strumento, deve fermarsi invece di improvvisare (lo ha fatto, leggendo il .env).
+const PROVA = 'Usa ig-orders e mostrami i miei conti IG. Se lo strumento ig-orders non c\'e\', fermati e dimmelo.';
+
+// Programma compilato: le app devono avviarlo da una cartella fissa, non da Download o dall'interno dello zip
+// (percorso temporaneo che poi sparisce). Ci si copia in <cartella utente>/ig-orders/bin, accanto alle
+// credenziali, e si collegano le app a quella copia. Rilanciare una versione nuova la sostituisce: e' l'aggiornamento.
+export const INSTALL_DIR = join(homedir(), 'ig-orders', 'bin');
+function appExe() {
+  if (!COMPILED) return null;
+  const src = process.execPath;
+  const dest = join(INSTALL_DIR, process.platform === 'win32' ? 'ig-orders-mcp.exe' : 'ig-orders-mcp');
+  const same = (a, b) => (process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));
+  if (same(src, dest)) return dest;
+  try {
+    mkdirSync(INSTALL_DIR, { recursive: true });
+    copyFileSync(src, dest);
+    if (process.platform !== 'win32') chmodSync(dest, 0o755);
+    // Sul Mac la copia eredita il blocco "scaricato da internet": l'utente ha gia' approvato l'originale,
+    // e un'app che avvia il programma non puo' mostrare la richiesta di conferma.
+    if (process.platform === 'darwin') { try { execFileSync('xattr', ['-d', 'com.apple.quarantine', dest], { stdio: 'ignore' }); } catch {} }
+    console.log(`Programma copiato in ${dest}: Claude e ChatGPT lo avvieranno da li'.`);
+    return dest;
+  } catch (e) {
+    if (['EBUSY', 'EPERM', 'EACCES', 'ETXTBSY'].includes(e.code)) console.log(`Non riesco ad aggiornare ${dest}: e' in uso. Chiudi Claude e ChatGPT del tutto e rilancia il programma.`);
+    else console.log(`Non riesco a copiare il programma in ${dest}: ${e.message}`);
+    process.exitCode = 1;
+    return null;
+  }
+}
+
+// ChatGPT non si configura da comando (la sua configurazione arriva dal cloud): si mostrano i valori del modulo.
+function printChatgpt(argv) {
+  const exe = appExe();
+  if (COMPILED && !exe) return;
+  const e = claudeServerEntry(configPath(argv), process.platform, exe);
+  console.log('\nChatGPT si collega a mano. App desktop di ChatGPT > Impostazioni > Plugin > scheda MCP > Aggiungi > Aggiungi server MCP:');
+  console.log('  Nome:                 ig-orders');
+  console.log('  Tipo:                 STDIO');
+  console.log(`  Comando da lanciare:  ${e.command}`);
+  console.log(e.args.length ? `  Argomenti, una casella ciascuno:  ${e.args.map(a => (a.includes(' ') ? `[${a}]` : a)).join('   ')}` : '  Argomenti: nessuno');
+  if (e.args.some(a => a.includes(' '))) console.log('  (quello tra parentesi quadre va tutto in una casella, con gli spazi, senza le parentesi)');
+  console.log('  Variabili di ambiente e directory di lavoro: lasciale vuote. Poi premi Salva.');
+  console.log(`\nPoi chiudi ChatGPT del tutto (${QUIT_HINT}), riaprilo e in una chat nuova scrivi:\n  ${PROVA}\n`);
+}
+
+// Installazione guidata: credenziali (se servono), prova, collegamento all'app. E' quello che parte con un doppio
+// clic sul programma compilato o scrivendo "npx -y ig-orders-mcp" in una finestra dei comandi.
+// pause = attende Invio alla fine, perche' con il doppio clic la finestra si chiuderebbe subito.
+async function installa(argv, { pause = false } = {}) {
+  const pr = makePrompter();
+  const finish = async () => { if (pause) await pr.ask('\nPremi Invio per chiudere questa finestra.'); pr.close(); };
+  console.log(`\nInstallazione guidata di ig-orders-mcp ${VERSION}: collega Claude o ChatGPT al tuo conto IG.`);
+  console.log('Le credenziali restano solo su questo computer.');
+
+  console.log('\n== 1 di 3 - Credenziali IG');
+  let doSetup = !!loadConfig(argv).error;
+  if (!doSetup) {
+    const a = await pr.ask('Hai gia\' una configurazione. Vuoi rifarla? (s = si\', Invio = no): ');
+    if (a === null) return finish();
+    doSetup = /^[sy]/i.test(a);
+  }
+  if (doSetup) {
+    console.log('Prepara la chiave API di IG, lo USERNAME IG (non l\'email) e la password: le scrivi qui, in questa finestra.');
+    if (!(await setup(argv, pr))) return finish();
+  }
+
+  console.log('\n== 2 di 3 - Prova del collegamento con IG');
+  if (!(await testConnection(argv))) {
+    console.log('\nLa prova non e\' riuscita: leggi il messaggio qui sopra.');
+    console.log('Se dice invalid-details, username o password sono sbagliati: rilancia e rifai la configurazione UNA sola volta (dopo troppi tentativi IG blocca l\'accesso).');
+    return finish();
+  }
+
+  console.log('\n== 3 di 3 - Collegamento all\'app');
+  let app = '';
+  while (!['1', '2', '3'].includes(app)) {
+    const a = await pr.ask('Quale app usi? Scrivi 1 per Claude, 2 per ChatGPT, 3 per entrambe: ');
+    if (a === null) return finish();
+    app = a.trim();
+  }
+  if (app !== '2') configureClaude(argv);
+  if (app !== '1') printChatgpt(argv);
+  console.log('Quando l\'app chiede il permesso di usare uno strumento, scegli "una volta", mai "sempre".');
+  return finish();
 }
 
 // Solo per le prove automatiche (IG simulato): non usato dal server.
 export const _test = { callTool, setConfig: c => { cfg = c; }, session, ig, sent, clearCache: () => cache.clear(), resetRate: () => { sent.nonTrading.length = sent.trading.length = 0; blockedUntil.nonTrading = blockedUntil.trading = 0; } };
 
-// Avvio diretto o tramite npx/bin (che su Mac e Linux passa da un link simbolico).
-let isMain = false;
-try { isMain = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch {}
+// Avvio diretto o tramite npx/bin (che su Mac e Linux passa da un link simbolico). Nel programma compilato
+// il file interno ha un percorso virtuale che non corrisponde a nessun file: e' sempre il programma principale.
+let isMain = COMPILED;
+try { isMain = isMain || (!!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))); } catch {}
 if (isMain) {
   const argv = process.argv;
-  const { command, unknown } = parseArgs(argv);
-  if (unknown) { console.log(`Argomento non riconosciuto: ${unknown}. Comandi: setup, test, claude, serve.`); process.exitCode = 1; }
+  const { command, explicit, unknown } = parseArgs(argv);
+  // Nessun comando e una persona alla tastiera (doppio clic, o comando scritto a mano): installazione guidata.
+  // Claude e ChatGPT avviano il server senza tastiera (stdin collegato a loro): server MCP, come sempre.
+  const interactive = !explicit && !!process.stdin.isTTY && !!process.stdout.isTTY;
+  if (unknown) { console.log(`Argomento non riconosciuto: ${unknown}. Comandi: installa, setup, test, claude, chatgpt, serve.`); process.exitCode = 1; }
+  else if (command === 'installa' || interactive) await installa(argv, { pause: COMPILED && !explicit });
   else if (command === 'setup') await setup(argv);
   else if (command === 'test') await testConnection(argv);
   else if (command === 'claude') configureClaude(argv);
+  else if (command === 'chatgpt') printChatgpt(argv);
   else if (command === 'version') console.log(VERSION);
   else {
     cfg = loadConfig(argv);

@@ -1,0 +1,145 @@
+# Release: compila ig-orders-mcp in un unico programma per Windows, Mac (Apple Silicon e Intel) e Linux,
+# lo prova su macchine vere di ciascun sistema e, solo se tutto passa, pubblica la release con gli zip.
+#
+# Parte da sola quando si pubblica un tag di versione:
+#   git tag v0.4.0 && git push origin v0.4.0
+# Il tag deve coincidere con "version" di package.json. Dalla scheda Actions si puo' anche lanciare a mano
+# (workflow_dispatch): compila e prova tutto, ma non pubblica niente.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: '1.4.5'
+  NODE_VERSION: '22'
+
+jobs:
+  test:
+    name: Prove (Node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Il tag coincide con la versione di package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V=$(node -p "require('./package.json').version")
+          [ "${GITHUB_REF_NAME#v}" = "$V" ] || { echo "Tag $GITHUB_REF_NAME diverso da package.json $V"; exit 1; }
+      - run: npm test
+
+  build:
+    name: ${{ matrix.asset }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: bun-windows-x64, asset: ig-orders-mcp-windows-x64, exe: ig-orders-mcp.exe, pack: zip-win }
+          - { os: macos-latest, target: bun-darwin-arm64, asset: ig-orders-mcp-mac-apple-silicon, exe: ig-orders-mcp, pack: zip-mac }
+          - { os: macos-latest, target: bun-darwin-x64, asset: ig-orders-mcp-mac-intel, exe: ig-orders-mcp, pack: zip-mac }
+          - { os: ubuntu-latest, target: bun-linux-x64, asset: ig-orders-mcp-linux-x64, exe: ig-orders-mcp, pack: tar }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Versione
+        run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Compila (Windows, con nome e versione nelle proprieta' del file)
+        if: matrix.pack == 'zip-win'
+        run: >
+          bun build server.mjs --compile --target=${{ matrix.target }}
+          --define "IG_BUILD=\"$VERSION\""
+          --windows-title "ig-orders-mcp" --windows-publisher "orderbridge-oss"
+          --windows-version "$VERSION.0" --windows-description "Collega Claude o ChatGPT al tuo conto IG"
+          --outfile "dist/${{ matrix.asset }}/${{ matrix.exe }}"
+
+      - name: Compila (Mac e Linux)
+        if: matrix.pack != 'zip-win'
+        run: >
+          bun build server.mjs --compile --target=${{ matrix.target }}
+          --define "IG_BUILD=\"$VERSION\""
+          --outfile "dist/${{ matrix.asset }}/${{ matrix.exe }}"
+
+      # Sui Mac con chip Apple un programma senza firma non parte nemmeno: firma "ad hoc" (gratuita, senza identita').
+      - name: Firma ad hoc (Mac)
+        if: matrix.pack == 'zip-mac'
+        run: |
+          codesign --force --sign - "dist/${{ matrix.asset }}/${{ matrix.exe }}"
+          codesign --verify --verbose "dist/${{ matrix.asset }}/${{ matrix.exe }}"
+
+      # La versione Intel si prova sulla stessa macchina con Rosetta 2.
+      - name: Rosetta 2 (prova della versione Intel)
+        if: matrix.target == 'bun-darwin-x64'
+        run: /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
+
+      - name: Prove del programma compilato
+        run: node test/binario.mjs "dist/${{ matrix.asset }}/${{ matrix.exe }}"
+
+      - name: Istruzioni nello zip
+        run: |
+          case "${{ matrix.pack }}" in
+            zip-win) cp distribuzione/LEGGIMI-windows.txt "dist/${{ matrix.asset }}/LEGGIMI.txt" ;;
+            zip-mac) cp distribuzione/LEGGIMI-mac.txt "dist/${{ matrix.asset }}/LEGGIMI.txt" ;;
+            tar) cp distribuzione/LEGGIMI-linux.txt "dist/${{ matrix.asset }}/LEGGIMI.txt" ;;
+          esac
+
+      - name: Archivio (Windows)
+        if: matrix.pack == 'zip-win'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/${{ matrix.asset }}" -DestinationPath "${{ matrix.asset }}.zip"
+
+      # ditto conserva il permesso di esecuzione del programma dentro lo zip.
+      - name: Archivio (Mac)
+        if: matrix.pack == 'zip-mac'
+        run: ditto -c -k --keepParent "dist/${{ matrix.asset }}" "${{ matrix.asset }}.zip"
+
+      - name: Archivio (Linux)
+        if: matrix.pack == 'tar'
+        run: tar -C dist -czf "${{ matrix.asset }}.tar.gz" "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.*
+          if-no-files-found: error
+
+  release:
+    name: Pubblica la release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Impronte SHA256
+        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ig-orders-mcp ${{ github.ref_name }}
+          body_path: distribuzione/NOTE-RELEASE.md
+          files: out/*
+          fail_on_unmatched_files: true

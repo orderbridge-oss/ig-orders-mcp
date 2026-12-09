@@ -1,0 +1,14 @@
+ig-orders-mcp - collega Claude o ChatGPT al tuo conto IG
+
+  tar xzf ig-orders-mcp-linux-x64.tar.gz
+  ./ig-orders-mcp-linux-x64/ig-orders-mcp
+
+Senza argomenti, in un terminale, parte l'installazione guidata: credenziali IG,
+prova del collegamento e collegamento a Claude (oppure i valori da inserire in ChatGPT).
+Il programma si copia da solo in ~/ig-orders/bin e le app lo avviano da li'.
+
+Comandi singoli: ig-orders-mcp setup | test | claude | chatgpt | serve
+Le credenziali restano solo sul tuo computer, nel file ~/ig-orders/.env.
+
+Software open source fornito "cosi' com'e'", senza garanzie (licenza MIT). Non e' collegato
+ne' approvato da IG e non fornisce consulenza finanziaria.

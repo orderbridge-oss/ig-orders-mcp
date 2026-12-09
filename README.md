@@ -34,9 +34,24 @@ Sul Mac, se Node.js manca, ti viene chiesta la password del Mac per installarlo.
 
 Il comando si può rilanciare quando vuoi, per esempio per collegare l'altra app: se la configurazione c'è già, ti chiede se rifarla.
 
+## Senza Node.js: programma già pronto
+
+Dalla pagina delle [release](https://github.com/orderbridge-oss/ig-orders-mcp/releases/latest) scarica lo zip del tuo computer:
+
+| Il tuo computer | File |
+|---|---|
+| Windows | `ig-orders-mcp-windows-x64.zip` |
+| Mac con chip Apple (M1, M2, M3, M4…) | `ig-orders-mcp-mac-apple-silicon.zip` |
+| Mac con processore Intel | `ig-orders-mcp-mac-intel.zip` |
+| Linux | `ig-orders-mcp-linux-x64.tar.gz` |
+
+Estrai lo zip e fai doppio clic su `ig-orders-mcp` (su Windows `ig-orders-mcp.exe`): parte la stessa installazione guidata, con credenziali, prova e collegamento all'app. Il programma si copia da solo in `<cartella utente>/ig-orders/bin` e le app lo avviano da lì; per aggiornarlo si scarica la versione nuova e si rifà il doppio clic.
+
+Il programma non è firmato a pagamento: la prima volta Windows mostra "Windows ha protetto il PC" (Ulteriori informazioni → Esegui comunque) e il Mac lo blocca (Impostazioni di Sistema → Privacy e sicurezza → Apri comunque). Le istruzioni complete sono nel `LEGGIMI.txt` dentro lo zip. Ogni release è compilata e provata da GitHub su Windows, Mac e Linux ([pipeline](.github/workflows/release.yml)).
+
 ## Installazione passo passo
 
-Gli stessi passi, uno alla volta. Valgono sempre, anche se hai usato l'installazione rapida.
+Gli stessi passi, uno alla volta. Valgono sempre, anche se hai usato l'installazione rapida. Se hai già Node.js, `npx -y ig-orders-mcp installa` li fa tutti in sequenza con le stesse domande.
 
 ### 1. Configura le credenziali
 

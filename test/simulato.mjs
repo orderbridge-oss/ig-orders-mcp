@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const server = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
-const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, parsePL, registroPath, unrealizedPL, parseExpiry, tuning, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
+const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, parsePL, registroPath, unrealizedPL, parseExpiry, tuning, selfCmd, COMPILED, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
 // Le prove fanno decine di chiamate in un secondo: freno e memoria spenti, poi provati a parte con tempi brevi.
 const TUNING_PROVE = { nonTrading: 1e6, trading: 1e6, windowMs: 60000, maxWaitMs: 25000, retryMs: 50, cache: false };
 Object.assign(tuning, TUNING_PROVE);
@@ -515,10 +515,18 @@ await ok('protocollo: initialize, tools/list, errore di configurazione', () => n
 // --- Argomenti: il percorso del file e' posizionale (npx intercetta le opzioni --qualcosa)
 await ok('argomenti', () => {
   const p = a => parseArgs(['node', 'server.mjs', ...a]);
-  assert.deepEqual(p([]), { command: 'serve', file: DEFAULT_CONFIG, unknown: null });
-  assert.deepEqual(p(['setup', 'C:\\x\\.env']), { command: 'setup', file: 'C:\\x\\.env', unknown: null });
-  assert.deepEqual(p(['test', '--file', 'y.env']), { command: 'test', file: 'y.env', unknown: null });
+  assert.deepEqual(p([]), { command: 'serve', explicit: false, file: DEFAULT_CONFIG, unknown: null });
+  assert.deepEqual(p(['setup', 'C:\\x\\.env']), { command: 'setup', explicit: true, file: 'C:\\x\\.env', unknown: null });
+  assert.deepEqual(p(['test', '--file', 'y.env']), { command: 'test', explicit: true, file: 'y.env', unknown: null });
+  assert.deepEqual(p(['installa']), { command: 'installa', explicit: true, file: DEFAULT_CONFIG, unknown: null });
+  assert.equal(p(['chatgpt']).command, 'chatgpt');
   assert.equal(p(['boh']).unknown, 'boh');
+});
+await ok('comandi da mostrare: npx oppure il programma compilato', () => {
+  assert.equal(selfCmd('test'), 'npx -y ig-orders-mcp test');
+  assert.equal(selfCmd('setup', 'C:\\x\\ig.env'), 'npx -y ig-orders-mcp setup "C:\\x\\ig.env"');
+  assert.equal(selfCmd('claude', DEFAULT_CONFIG, true, 'C:\\Programmi\\ig-orders-mcp.exe'), '"C:\\Programmi\\ig-orders-mcp.exe" claude');
+  assert.equal(COMPILED, false, 'con node non e\' il programma compilato');
 });
 
 // --- Setup guidato con risposte incollate tutte insieme
@@ -582,6 +590,56 @@ await ok('claude: comando per sistema', () => {
   assert.deepEqual(claudeServerEntry(DEFAULT_CONFIG, 'win32'), { command: 'cmd', args: ['/c', 'npx', '-y', 'ig-orders-mcp'] });
   assert.deepEqual(claudeServerEntry(DEFAULT_CONFIG, 'darwin'), { command: '/bin/zsh', args: ['-lc', 'npx -y ig-orders-mcp'] });
   assert.deepEqual(claudeServerEntry('/a b/x.env', 'darwin').args, ['-lc', "npx -y ig-orders-mcp 'serve' '/a b/x.env'"]);
+  // Programma compilato: percorso diretto, su ogni sistema, senza npx ne' shell.
+  assert.deepEqual(claudeServerEntry(DEFAULT_CONFIG, 'win32', 'C:\\x\\ig-orders-mcp.exe'), { command: 'C:\\x\\ig-orders-mcp.exe', args: [] });
+  assert.deepEqual(claudeServerEntry('/a b/x.env', 'darwin', '/Users/u/ig-orders-mcp'), { command: '/Users/u/ig-orders-mcp', args: ['serve', '/a b/x.env'] });
+});
+
+// --- Installazione guidata: IG simulato caricato prima del server (--import), nessuna rete
+const fakeIg = join(tmp, 'ig-finto.mjs');
+writeFileSync(fakeIg, `globalThis.fetch = async (url, opts) => {
+  const res = (o, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(o) });
+  if (url.endsWith('/session')) return JSON.parse(opts.body).identifier === 'sbagliato'
+    ? res({ errorCode: 'error.security.invalid-details' }, 401)
+    : res({ oauthToken: { access_token: 'a', refresh_token: 'r', expires_in: '1800' }, accountId: 'AAA11' });
+  if (url.endsWith('/accounts')) return res({ accounts: [{ accountId: 'AAA11', accountName: 'CFD', currency: 'EUR', balance: { balance: 100, available: 100 } }] });
+  return res({ errorCode: 'non simulato' }, 404);
+};
+`);
+const runInstalla = (file, input, extraEnv = {}) => new Promise(done => {
+  const p = spawn(process.execPath, ['--import', pathToFileURL(fakeIg).href, server, 'installa', file], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...extraEnv } });
+  let out = '';
+  p.stdout.on('data', d => (out += d));
+  p.on('close', code => done({ code, out }));
+  p.stdin.end(input);
+});
+await ok('installa: da zero, credenziali + prova + valori per ChatGPT in un\'unica sessione', async () => {
+  const file = join(tmp, 'installa', '.env');
+  const r = await runInstalla(file, 'live\nKEY9\nutente\nsegreta\n\n\n2\n');
+  assert.equal(r.code, 0, r.out);
+  assert.equal(loadConfig(['', '', '--file', file]).apiKey, 'KEY9');
+  assert.match(r.out, /== 2 di 3[\s\S]*AAA11[\s\S]*== 3 di 3/);
+  assert.match(r.out, /Comando da lanciare: {2}(cmd|\/bin\/zsh|npx)/);
+  assert.match(r.out, /Se lo strumento ig-orders non c'e', fermati/);
+  assert.ok(!r.out.includes('segreta'), 'la password non deve comparire');
+});
+await ok('installa: configurazione gia\' presente, collega Claude senza richiedere le credenziali', async () => {
+  const file = join(tmp, 'installa', '.env');
+  const claudeFile = join(tmp, 'claude-installa.json');
+  writeFileSync(claudeFile, '{}');
+  const r = await runInstalla(file, '\n1\n', { IG_CLAUDE_CONFIG: claudeFile });
+  assert.equal(r.code, 0, r.out);
+  assert.ok(!/Ambiente: scrivi demo/.test(r.out), 'non doveva rifare il setup');
+  assert.deepEqual(JSON.parse(readFileSync(claudeFile, 'utf8')).mcpServers['ig-orders'], claudeServerEntry(file));
+});
+await ok('installa: prova fallita, si ferma prima di collegare le app', async () => {
+  const file = join(tmp, 'installa-ko', '.env');
+  const claudeFile = join(tmp, 'claude-ko.json');
+  writeFileSync(claudeFile, '{}');
+  const r = await runInstalla(file, 'demo\nKEY\nsbagliato\npw\n\n\n1\n', { IG_CLAUDE_CONFIG: claudeFile });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /invalid-details[\s\S]*La prova non e' riuscita/);
+  assert.equal(readFileSync(claudeFile, 'utf8'), '{}', 'Claude non doveva essere toccato');
 });
 
 console.log(`\n${passed} prove superate.`);
