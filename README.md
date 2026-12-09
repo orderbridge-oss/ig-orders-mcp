@@ -9,10 +9,32 @@ Gira **solo sul tuo computer**: le credenziali restano in un file locale e non p
 ## Cosa serve
 
 - Windows o Mac con l'**app desktop di ChatGPT** (oppure di Claude)
-- **Node.js** versione 18 o superiore: [nodejs.org](https://nodejs.org), versione "LTS". Dopo l'installazione riavvia il computer.
+- **Node.js** versione 18 o superiore: lo installa da solo l'installazione rapida; a mano da [nodejs.org](https://nodejs.org), versione "LTS".
 - Un conto IG con la **chiave API**: su ig.com, My IG → Impostazioni → API. Si crea una chiave per il conto reale e una per il demo.
 
-## Installazione
+## Installazione rapida: un solo comando
+
+Il comando installa Node.js se manca, ti fa inserire le credenziali, prova il collegamento e collega Claude (per ChatGPT ti mostra cosa scrivere nelle impostazioni).
+
+**Windows:** apri il **Prompt dei comandi** (Start → scrivi `cmd` → Invio) e incolla:
+
+```
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.ps1 | iex"
+```
+
+**Mac:** apri l'app **Terminale** e incolla:
+
+```
+curl -fsSL https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.sh | sh
+```
+
+Sul Mac, se Node.js manca, ti viene chiesta la password del Mac per installarlo. Puoi leggere prima cosa fanno gli script: [install.ps1](install.ps1) e [install.sh](install.sh). Alla fine chiudi l'app del tutto, riaprila e prova come al [passo 4](#4-riavvia-e-prova).
+
+Il comando si può rilanciare quando vuoi, per esempio per collegare l'altra app: se la configurazione c'è già, ti chiede se rifarla.
+
+## Installazione passo passo
+
+Gli stessi passi, uno alla volta. Valgono sempre, anche se hai usato l'installazione rapida.
 
 ### 1. Configura le credenziali
 
