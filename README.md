@@ -100,6 +100,17 @@ Non esistono comandi per chiamate libere all'API. IG limita i prezzi storici a c
 
 Il **trailing stop** funziona solo se è attivo nelle preferenze del tuo conto IG (piattaforma IG → Impostazioni). Se è spento, IG rifiuta l'ordine.
 
+### Limiti di richieste di IG
+
+IG concede circa **30 richieste al minuto** per conto per tutto ciò che non è un ordine (ricerche, dettagli, watchlist), circa **100 al minuto** per gli ordini e circa **10.000 dati storici a settimana**. Il server:
+
+- ricorda per qualche secondo conti, regole degli strumenti e ricerche, per non chiederli due volte;
+- vicino al limite aspetta qualche secondo invece di farsi bloccare, e se l'attesa sarebbe troppo lunga si ferma dicendo dopo quanti secondi riprovare;
+- se IG blocca una lettura, riprova da solo una volta; un ordine non lo ripete mai;
+- accetta più ricerche (`queries`) e più titoli per watchlist (`epics`) in una sola chiamata.
+
+Per una watchlist con molti titoli conviene crearla direttamente con tutti gli epic: è una sola richiesta a IG. Nel nome delle watchlist IG accetta solo lettere, numeri e spazi.
+
 Esempio:
 
 ```

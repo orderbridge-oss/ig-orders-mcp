@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const server = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
-const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, parsePL, registroPath, unrealizedPL, parseExpiry, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
+const { estimateMargin, loadConfig, parseArgs, claudeServerEntry, parsePL, registroPath, unrealizedPL, parseExpiry, tuning, DEFAULT_CONFIG, _test } = await import(pathToFileURL(server).href);
+// Le prove fanno decine di chiamate in un secondo: freno e memoria spenti, poi provati a parte con tempi brevi.
+const TUNING_PROVE = { nonTrading: 1e6, trading: 1e6, windowMs: 60000, maxWaitMs: 25000, retryMs: 50, cache: false };
+Object.assign(tuning, TUNING_PROVE);
 const tmp = mkdtempSync(join(tmpdir(), 'ig-orders-test-'));
 let passed = 0;
 const ok = (name, fn) => Promise.resolve(fn()).then(() => { passed++; console.log('ok  ' + name); });
@@ -45,6 +48,10 @@ globalThis.fetch = async (url, opts) => {
   if (path === '/watchlists' && opts.method === 'GET') return res({ watchlists: [{ id: '123', name: 'La mia watchlist', editable: true, deleteable: false }, { id: 'Major FX', name: 'FX Principali', editable: false, deleteable: false }] });
   if (path === '/watchlists/123' && opts.method === 'GET') return res({ markets: [{ epic: 'EPIC.TEST', instrumentName: 'Test', instrumentType: 'INDICES', marketStatus: 'TRADEABLE', bid: 100, offer: 101, percentageChange: 0.5 }] });
   if (path === '/watchlists' && opts.method === 'POST') return res({ watchlistId: '456', status: 'SUCCESS' });
+  const blocked = () => ({ ok: false, status: 403, text: async () => JSON.stringify({ errorCode: 'error.public-api.exceeded-account-allowance' }) });
+  if (path === '/watchlists/123' && opts.method === 'PUT' && JSON.parse(opts.body).epic === 'EPIC.BLOCCO') return blocked();
+  if (path === '/markets?searchTerm=LIMITE' && !(globalThis.limiteVisto = (globalThis.limiteVisto || 0) + 1, globalThis.limiteVisto > 1)) return blocked();
+  if (path.startsWith('/markets?searchTerm=')) return res({ markets: [{ epic: 'EPIC.' + decodeURIComponent(path.split('=')[1]).toUpperCase(), instrumentName: decodeURIComponent(path.split('=')[1]), marketStatus: 'TRADEABLE' }] });
   if (path.startsWith('/watchlists/123')) return res({ status: 'SUCCESS' });
   if (path === '/positions' && opts.method === 'GET') return res({ positions: [
     { position: { dealId: 'D1', direction: 'BUY', size: 0.04, level: 1.12, stopLevel: 1.10, limitLevel: 1.15 }, market: { epic: 'EPIC.TEST', instrumentName: 'Test', bid: 1.13, offer: 1.1302 } },
@@ -409,6 +416,75 @@ await ok('watchlist: elenco, contenuto, crea, aggiungi, togli, cancella', async 
   assert.deepEqual([calls.at(-1).method, calls.at(-1).path], ['DELETE', '/watchlists/123']);
   assert.match(ultimaRiga(), /ig_modifica_watchlist .* SUCCESS/);
   assert.ok((await call('ig_modifica_watchlist', { azione: 'aggiungi', watchlistId: '123' })).isError, 'manca l\'epic');
+});
+
+// --- 0.3.1: limite di richieste IG
+await ok('freno: vicino al limite aspetta invece di farsi bloccare', async () => {
+  Object.assign(tuning, { nonTrading: 2, windowMs: 300, maxWaitMs: 1000 });
+  _test.resetRate();
+  const t0 = Date.now();
+  for (let i = 0; i < 3; i++) await _test.ig('GET', '/accounts');
+  assert.ok(Date.now() - t0 >= 250, 'la terza richiesta doveva aspettare');
+  Object.assign(tuning, TUNING_PROVE);
+});
+await ok('freno: se l\'attesa e\' troppo lunga si ferma con un messaggio chiaro', async () => {
+  Object.assign(tuning, { nonTrading: 1, windowMs: 5000, maxWaitMs: 100 });
+  _test.resetRate();
+  const r = await call('ig_cerca_strumento', { query: 'freno' }); // conti gia' in sessione: una sola richiesta, che passa
+  assert.ok(!r.isError, r.content[0].text);
+  const r2 = await call('ig_cerca_strumento', { query: 'altro' });
+  assert.match(r2.content[0].text, /Troppe richieste a IG.*Riprova tra circa \d+ secondi/);
+  Object.assign(tuning, TUNING_PROVE);
+  _test.resetRate();
+});
+await ok('ordini e letture hanno limiti separati', async () => {
+  Object.assign(tuning, { nonTrading: 1, windowMs: 5000, maxWaitMs: 100 });
+  _test.resetRate();
+  _test.sent.nonTrading.push(Date.now()); // letture gia' al limite
+  await assert.rejects(_test.ig('GET', '/accounts'), /Troppe richieste/);
+  await _test.ig('DELETE', '/workingorders/otc/W1', { version: '2' }); // un ordine passa lo stesso
+  Object.assign(tuning, TUNING_PROVE);
+  _test.resetRate();
+});
+await ok('blocco di IG su una lettura: riprova da sola una volta', async () => {
+  const r = await call('ig_cerca_strumento', { query: 'LIMITE' });
+  assert.ok(!r.isError, r.content[0].text);
+  assert.equal(calls.filter(c => c.path === '/markets?searchTerm=LIMITE').length, 2);
+  _test.resetRate();
+});
+await ok('memoria: regole dello strumento e conti non riletti dentro la stessa operazione', async () => {
+  Object.assign(tuning, { cache: true });
+  _test.clearCache();
+  const n = c => calls.filter(x => x.path === c).length;
+  const [m0, a0] = [n('/markets/EPIC.TEST'), n('/accounts')];
+  await call('ig_dettagli_strumento', { epic: 'EPIC.TEST', accountId: 'AAA11', size: 0.5 });
+  await call('ig_dettagli_strumento', { epic: 'EPIC.TEST', accountId: 'AAA11', size: 1 });
+  assert.deepEqual([n('/markets/EPIC.TEST') - m0, n('/accounts') - a0], [1, 1]);
+  await call('ig_conti', {}); // i saldi invece sempre aggiornati
+  assert.equal(n('/accounts') - a0, 2);
+  await call('ig_cerca_strumento', { query: 'ricordami' }); await call('ig_cerca_strumento', { query: 'Ricordami' });
+  assert.equal(n('/markets?searchTerm=ricordami') + n('/markets?searchTerm=Ricordami'), 1);
+  Object.assign(tuning, TUNING_PROVE);
+});
+await ok('ricerca multipla: piu\' nomi in una chiamata', async () => {
+  const o = JSON.parse((await call('ig_cerca_strumento', { queries: ['apple', 'tesla'] })).content[0].text);
+  assert.deepEqual(Object.keys(o.risultati), ['apple', 'tesla']);
+  assert.equal(o.risultati.tesla[0].epic, 'EPIC.TESLA');
+});
+await ok('watchlist: piu\' titoli insieme, e uno stop pulito se IG blocca', async () => {
+  let o = JSON.parse((await call('ig_modifica_watchlist', { azione: 'aggiungi', watchlistId: '123', epics: ['EPIC.TEST', 'EPIC.FX'] })).content[0].text);
+  assert.deepEqual([o.stato, o.fatti], ['SUCCESS', ['EPIC.TEST', 'EPIC.FX']]);
+  o = JSON.parse((await call('ig_modifica_watchlist', { azione: 'aggiungi', watchlistId: '123', epics: ['EPIC.TEST', 'EPIC.BLOCCO', 'EPIC.FX'] })).content[0].text);
+  assert.deepEqual([o.stato, o.fatti, o.mancanti], ['PARZIALE', ['EPIC.TEST'], ['EPIC.BLOCCO', 'EPIC.FX']]);
+  assert.equal(calls.filter(c => c.method === 'PUT' && c.body?.epic === 'EPIC.BLOCCO').length, 1, 'le scritture non si ripetono da sole');
+  _test.resetRate();
+});
+await ok('watchlist: nome con trattino rifiutato prima di chiamare IG, crea con tutti gli epic', async () => {
+  const n = calls.length;
+  assert.match((await call('ig_modifica_watchlist', { azione: 'crea', nome: 'Graham Net-Net' })).content[0].text, /solo lettere, numeri e spazi/);
+  assert.equal(calls.length, n);
+  assert.ok(!(await call('ig_modifica_watchlist', { azione: 'crea', nome: 'Magic Formula 30', epics: ['EPIC.TEST', 'EPIC.FX', 'EPIC.TEST'] })).isError);
+  assert.deepEqual(calls.at(-1).body, { name: 'Magic Formula 30', epics: ['EPIC.TEST', 'EPIC.FX'] });
 });
 
 // --- Protocollo MCP su stdio (senza configurazione: nessuna chiamata a IG)

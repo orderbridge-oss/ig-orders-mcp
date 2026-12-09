@@ -22,7 +22,7 @@ import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 import { randomInt } from 'node:crypto';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'setup', 'test', 'claude'];
 export function parseArgs(argv) {
@@ -81,7 +81,50 @@ let cfg = { error: 'Configurazione non caricata.' };
 // ---------------------------------------------------------------------------
 const session = { access: null, refresh: null, exp: 0, accountId: null };
 
+// Limiti IG per chiave API e conto: circa 30 richieste al minuto per tutto cio' che non e' un ordine
+// (ricerche, dettagli, watchlist, storico), circa 100 al minuto per gli ordini. Si sta un po' sotto e,
+// vicino al limite, si aspetta invece di farsi bloccare. Se l'attesa sarebbe troppo lunga per una
+// chiamata dell'app, ci si ferma con un messaggio chiaro. I valori si cambiano solo nelle prove.
+export const tuning = { nonTrading: 25, trading: 90, windowMs: 60000, maxWaitMs: 25000, retryMs: 15000, cache: true };
+const sent = { nonTrading: [], trading: [] };
+const blockedUntil = { nonTrading: 0, trading: 0 };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const isTrading = (method, path) => method !== 'GET' && /^\/(positions|workingorders)\/otc/.test(path);
+
+async function rateGate(kind) {
+  const q = sent[kind];
+  for (;;) {
+    const now = Date.now();
+    while (q.length && q[0] <= now - tuning.windowMs) q.shift();
+    if (now >= blockedUntil[kind] && q.length < tuning[kind]) { q.push(now); return; }
+    const wait = Math.max(blockedUntil[kind] - now, q.length >= tuning[kind] ? q[0] + tuning.windowMs - now : 0);
+    if (wait > tuning.maxWaitMs) {
+      throw Object.assign(new Error(`Troppe richieste a IG nell'ultimo minuto: mi fermo per non farti bloccare da IG. Riprova tra circa ${Math.ceil(wait / 1000)} secondi.`), { localLimit: true });
+    }
+    await sleep(wait + 50);
+  }
+}
+
+// Dopo un blocco confermato di IG si sta fermi per un minuto, cosi' le richieste successive non peggiorano le cose.
+const block = kind => { blockedUntil[kind] = Date.now() + tuning.windowMs; };
+
+// Memoria breve per i dati che non cambiano da un secondo all'altro (conti, regole degli strumenti, ricerche).
+const cache = new Map();
+function cached(key, ttlMs, fn) {
+  if (!tuning.cache) return fn();
+  const hit = cache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.p;
+  const p = fn();
+  cache.set(key, { exp: Date.now() + ttlMs, p });
+  p.catch(() => cache.delete(key)); // un errore non resta in memoria
+  return p;
+}
+const forget = prefix => { for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k); };
+
+const ALLOWANCE = /^error\.public-api\.exceeded-(account|api-key)-allowance$/;
+
 async function igRaw(method, path, { version = '1', body, auth = true, accountId, extraHeaders } = {}) {
+  await rateGate(isTrading(method, path) || extraHeaders?._method ? 'trading' : 'nonTrading');
   const headers = {
     'Content-Type': 'application/json; charset=UTF-8',
     Accept: 'application/json; charset=UTF-8',
@@ -132,6 +175,14 @@ async function ig(method, path, opts = {}) {
   await ensureSession();
   try { return await igRaw(method, path, opts); }
   catch (e) {
+    if (ALLOWANCE.test(e.message)) {
+      // Le letture riprovano una volta dopo una pausa; le scritture mai, per non rischiare doppioni.
+      if (method !== 'GET') { block('nonTrading'); throw e; }
+      log('limite IG raggiunto, nuovo tentativo tra ' + tuning.retryMs / 1000 + ' secondi');
+      await sleep(tuning.retryMs);
+      try { return await igRaw(method, path, opts); }
+      catch (e2) { if (ALLOWANCE.test(e2.message)) block('nonTrading'); throw e2; }
+    }
     if (e.status !== 401) throw e;
     session.access = session.refresh = null; // token rifiutato: un solo nuovo tentativo con login pulito
     await login();
@@ -142,8 +193,10 @@ async function ig(method, path, opts = {}) {
 // ---------------------------------------------------------------------------
 // Logica di dominio
 // ---------------------------------------------------------------------------
-async function getAccounts() {
-  const { accounts } = await ig('GET', '/accounts');
+// fresh = saldo aggiornato (ig_conti); per controllare il conto basta la copia di un minuto fa.
+async function getAccounts(fresh = false) {
+  if (fresh) forget('accounts');
+  const { accounts } = await cached('accounts', 60000, () => ig('GET', '/accounts'));
   return accounts || [];
 }
 
@@ -158,7 +211,8 @@ async function resolveAccount(accountId) {
   return acc;
 }
 
-const getMarket = (epic, accountId) => ig('GET', '/markets/' + encodeURIComponent(epic), { version: '3', accountId });
+// Regole e prezzi di uno strumento: 10 secondi di memoria bastano a non rileggerli dentro la stessa operazione.
+const getMarket = (epic, accountId) => cached('market:' + epic, 10000, () => ig('GET', '/markets/' + encodeURIComponent(epic), { version: '3', accountId }));
 const instrumentCurrency = m => { const c = m.instrument?.currencies || []; return c.find(x => x.isDefault) || c[0] || null; };
 
 // IG restituisce "3.33" per la leva 30:1, che vale 1/30 esatto: senza correzione il margine esce 333,0 invece di 333,33.
@@ -404,7 +458,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: READ,
     run: async () => {
-      const accounts = await getAccounts();
+      const accounts = await getAccounts(true);
       return {
         ambiente: cfg.env,
         contoPredefinito: session.accountId,
@@ -420,21 +474,37 @@ const TOOLS = [
   {
     name: 'ig_cerca_strumento',
     title: 'Cerca strumento IG',
-    description: 'Cerca uno strumento per nome (es. "US 500", "EUR/USD", "Germany 40") e restituisce gli epic IG. Usalo sempre per trovare l\'epic.',
+    description: 'Cerca uno strumento per nome o ticker (es. "US 500", "EUR/USD", "Apple") e restituisce gli epic IG. Usalo sempre per trovare l\'epic. Per cercare piu\' strumenti usa queries (fino a 15) in una sola chiamata: il server distribuisce le richieste per non superare il limite di IG.',
     inputSchema: {
       type: 'object',
-      properties: { query: { type: 'string', description: 'Nome o parte del nome dello strumento.' } },
-      required: ['query'], additionalProperties: false,
+      properties: {
+        query: { type: 'string', description: 'Nome o parte del nome dello strumento.' },
+        queries: { type: 'array', items: { type: 'string' }, maxItems: 15, description: 'Piu\' ricerche in una volta (in alternativa a query).' },
+      },
+      additionalProperties: false,
     },
     annotations: READ,
-    run: async ({ query }) => {
-      const { markets } = await ig('GET', '/markets?searchTerm=' + encodeURIComponent(query));
-      return {
-        risultati: (markets || []).slice(0, 15).map(m => ({
+    run: async ({ query, queries }) => {
+      const list = queries?.length ? queries.slice(0, 15) : query ? [query] : [];
+      if (!list.length) throw new Error('Indica query oppure queries.');
+      const search = async (q, max) => {
+        const { markets } = await cached('search:' + q.toLowerCase(), 300000, () => ig('GET', '/markets?searchTerm=' + encodeURIComponent(q)));
+        return (markets || []).slice(0, max).map(m => ({
           epic: m.epic, nome: m.instrumentName, tipo: m.instrumentType, scadenza: m.expiry,
           stato: m.marketStatus, bid: m.bid, offer: m.offer,
-        })),
+        }));
       };
+      if (!queries?.length) return { risultati: await search(list[0], 15) };
+      // Ricerca multipla: 5 risultati per nome; se arriva il limite si restituisce quello che c'e'.
+      const risultati = {};
+      for (const [i, q] of list.entries()) {
+        try { risultati[q] = await search(q, 5); }
+        catch (e) {
+          if (!e.localLimit && !ALLOWANCE.test(e.message)) throw e;
+          return { risultati, nonCercati: list.slice(i), nota: 'Limite di richieste IG raggiunto: ripeti la ricerca per i nomi mancanti tra un minuto.' };
+        }
+      }
+      return { risultati };
     },
   },
   {
@@ -669,7 +739,7 @@ const TOOLS = [
       const m = await getMarket(epic);
       const marketId = m.instrument?.marketId;
       if (!marketId) throw new Error('IG non fornisce il sentiment per questo strumento.');
-      const s = await ig('GET', '/clientsentiment/' + encodeURIComponent(marketId));
+      const s = await cached('sentiment:' + marketId, 60000, () => ig('GET', '/clientsentiment/' + encodeURIComponent(marketId)));
       return {
         epic, strumento: m.instrument?.name, marketId,
         clientiLongPercento: s.longPositionPercentage, clientiShortPercento: s.shortPositionPercentage,
@@ -1102,34 +1172,54 @@ const TOOLS = [
   {
     name: 'ig_modifica_watchlist',
     title: 'Crea o modifica una watchlist',
-    description: 'Gestisce le watchlist dell\'utente: azione "crea" (nome ed eventuali epic), "aggiungi" o "togli" (watchlistId ed epic), "cancella" (watchlistId). Le watchlist di sistema di IG non si possono modificare. Non tocca posizioni ne\' ordini.',
+    description: 'Gestisce le watchlist dell\'utente: azione "crea" (nome ed eventuali epic), "aggiungi" o "togli" (watchlistId ed epic o epics), "cancella" (watchlistId). Per una lista con molti titoli conviene "crea" con tutti gli epic insieme: e\' una sola richiesta a IG. Nel nome solo lettere, numeri e spazi (IG rifiuta trattini e simboli). Le watchlist di sistema di IG non si possono modificare. Non tocca posizioni ne\' ordini.',
     inputSchema: {
       type: 'object',
       properties: {
         azione: { type: 'string', enum: ['crea', 'aggiungi', 'togli', 'cancella'] },
         watchlistId: { type: 'string', description: 'Id della watchlist (per aggiungi, togli, cancella).' },
-        nome: { type: 'string', description: 'Nome della nuova watchlist (per crea).' },
+        nome: { type: 'string', description: 'Nome della nuova watchlist (per crea): solo lettere, numeri e spazi.' },
         epic: { type: 'string', description: 'Epic dello strumento da aggiungere o togliere, da ig_cerca_strumento.' },
-        epics: { type: 'array', items: { type: 'string' }, description: 'Epic iniziali della nuova watchlist (per crea, facoltativo).' },
+        epics: { type: 'array', items: { type: 'string' }, maxItems: 50, description: 'Piu\' epic: quelli iniziali per crea (una sola richiesta a IG), oppure da aggiungere o togliere (fino a 25, il server li distribuisce nel tempo).' },
       },
       required: ['azione'], additionalProperties: false,
     },
     annotations: WRITE,
     run: async ({ azione, watchlistId, nome, epic, epics }) => {
       const need = (v, what) => { if (!v) throw new Error(`Per "${azione}" serve ${what}.`); };
-      let r;
       if (azione === 'crea') {
         need(nome, 'il nome');
-        r = await ig('POST', '/watchlists', { body: { name: nome, epics: epics || [] } });
-        return { esito: 'Watchlist creata', stato: r.status, watchlistId: r.watchlistId, nome,
+        if (!/^[\p{L}\p{N} ]{1,50}$/u.test(nome.trim())) throw new Error('Nome non valido: IG accetta solo lettere, numeri e spazi (niente trattini o simboli), fino a 50 caratteri.');
+        const list = [...new Set([...(epics || []), ...(epic ? [epic] : [])])];
+        const r = await ig('POST', '/watchlists', { body: { name: nome.trim(), epics: list } });
+        return { esito: 'Watchlist creata', stato: r.status, watchlistId: r.watchlistId, nome: nome.trim(), strumenti: list.length,
           ...(r.status === 'SUCCESS_NOT_ALL_INSTRUMENTS_ADDED' ? { nota: 'Alcuni strumenti non sono stati aggiunti: controlla gli epic.' } : {}) };
       }
       need(watchlistId, 'watchlistId');
-      if (azione === 'aggiungi') { need(epic, 'l\'epic'); r = await ig('PUT', '/watchlists/' + encodeURIComponent(watchlistId), { body: { epic } }); }
-      else if (azione === 'togli') { need(epic, 'l\'epic'); r = await ig('DELETE', `/watchlists/${encodeURIComponent(watchlistId)}/${encodeURIComponent(epic)}`); }
-      else if (azione === 'cancella') r = await ig('DELETE', '/watchlists/' + encodeURIComponent(watchlistId));
-      else throw new Error('Azione non valida: usa crea, aggiungi, togli o cancella.');
-      return { esito: { aggiungi: 'Strumento aggiunto', togli: 'Strumento tolto', cancella: 'Watchlist cancellata' }[azione], stato: r.status, watchlistId, ...(epic ? { epic } : {}) };
+      if (azione === 'cancella') {
+        const r = await ig('DELETE', '/watchlists/' + encodeURIComponent(watchlistId));
+        return { esito: 'Watchlist cancellata', stato: r.status, watchlistId };
+      }
+      if (azione !== 'aggiungi' && azione !== 'togli') throw new Error('Azione non valida: usa crea, aggiungi, togli o cancella.');
+      const list = [...new Set([...(epics || []), ...(epic ? [epic] : [])])];
+      need(list.length, 'l\'epic (o epics)');
+      if (list.length > 25) throw new Error('Al massimo 25 strumenti per volta: dividi la lista in piu\' chiamate, oppure crea una watchlist nuova con tutti gli epic insieme.');
+      const send = e => (azione === 'aggiungi'
+        ? ig('PUT', '/watchlists/' + encodeURIComponent(watchlistId), { body: { epic: e } })
+        : ig('DELETE', `/watchlists/${encodeURIComponent(watchlistId)}/${encodeURIComponent(e)}`));
+      const fatti = [], errori = [];
+      for (const [i, e] of list.entries()) {
+        try { await send(e); fatti.push(e); }
+        catch (err) {
+          if (err.localLimit || ALLOWANCE.test(err.message)) {
+            return { esito: 'Interrotto per il limite di richieste IG', stato: 'PARZIALE', watchlistId, fatti, errori, mancanti: list.slice(i),
+              nota: 'Ripeti la stessa azione per gli epic mancanti tra un minuto.' };
+          }
+          errori.push({ epic: e, motivo: err.message });
+        }
+      }
+      const label = azione === 'aggiungi' ? 'aggiunti' : 'tolti';
+      return { esito: `Strumenti ${label}: ${fatti.length} su ${list.length}`, stato: errori.length ? 'PARZIALE' : 'SUCCESS', watchlistId, fatti, ...(errori.length ? { errori } : {}) };
     },
   },
 ];
@@ -1139,6 +1229,10 @@ const HINTS = {
   'error.security.api-key-invalid': 'Chiave API non valida per questo ambiente (la chiave live non vale sul demo e viceversa).',
   'error.security.api-key-disabled': 'Chiave API disattivata o cancellata su IG: su ig.com > My IG > Impostazioni > API attivala o creane una nuova, poi rifai il setup.',
   'error.security.api-key-missing': 'La chiave API non e\' arrivata al server: controlla il file di configurazione.',
+  'error.public-api.exceeded-account-allowance': 'IG ha bloccato per troppe richieste al minuto su questo conto (circa 30). Aspetta un minuto e riprova. Per molti strumenti usa le richieste multiple (queries in ig_cerca_strumento, epics nelle watchlist).',
+  'error.public-api.exceeded-api-key-allowance': 'IG ha bloccato per troppe richieste al minuto con questa chiave API. Aspetta un minuto e riprova.',
+  'error.public-api.exceeded-account-trading-allowance': 'IG ha bloccato per troppi ordini al minuto. Aspetta un minuto prima di riprovare e controlla con ig_posizioni e ig_ordini_pendenti cosa e\' gia\' stato eseguito.',
+  'error.public-api.exceeded-account-historical-data-allowance': 'Finiti i dati storici della settimana concessi da IG (circa 10.000 punti per chiave API): chiedi meno candele o riprova la settimana prossima.',
   'error.security.invalid-details': 'Username o password non corretti per questo ambiente.',
   'service.security.authentication.failure-client-inactive-must-reapply': 'IG considera inattivo il profilo di questo username: va verificato con IG.',
   'error.security.client-suspended': 'IG ha sospeso l\'accesso del profilo (spesso dopo troppi login falliti).',
@@ -1173,7 +1267,7 @@ async function callTool(name, args) {
   const ctx = {};
   try {
     const out = await tool.run(args || {}, ctx);
-    if (scrive) registra(name, args, ctx.ref, out);
+    if (scrive) { registra(name, args, ctx.ref, out); forget('accounts'); } // dopo una scrittura i saldi vanno riletti
     return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
   } catch (e) {
     const msg = e.message || String(e);
@@ -1379,7 +1473,7 @@ function configureClaude(argv) {
 }
 
 // Solo per le prove automatiche (IG simulato): non usato dal server.
-export const _test = { callTool, setConfig: c => { cfg = c; }, session, ig };
+export const _test = { callTool, setConfig: c => { cfg = c; }, session, ig, sent, clearCache: () => cache.clear(), resetRate: () => { sent.nonTrading.length = sent.trading.length = 0; blockedUntil.nonTrading = blockedUntil.trading = 0; } };
 
 // Avvio diretto o tramite npx/bin (che su Mac e Linux passa da un link simbolico).
 let isMain = false;
