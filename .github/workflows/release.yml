@@ -1,5 +1,7 @@
 # Release: compila ig-orders-mcp in un unico programma per Windows, Mac (Apple Silicon e Intel) e Linux,
-# lo prova su macchine vere di ciascun sistema e, solo se tutto passa, pubblica la release con gli zip.
+# lo prova su macchine vere di ciascun sistema e pubblica la release con gli zip.
+# Windows e Linux sono obbligatori. I Mac no: le macchine Mac di GitHub a volte non arrivano mai (code piene)
+# e la release esce lo stesso; per aggiungerli dopo, dalla run del tag si usa "Re-run failed jobs".
 #
 # Parte da sola quando si pubblica un tag di versione:
 #   git tag v0.4.0 && git push origin v0.4.0
@@ -45,7 +47,7 @@ jobs:
         include:
           - { os: windows-latest, target: bun-windows-x64, asset: ig-orders-mcp-windows-x64, exe: ig-orders-mcp.exe, pack: zip-win }
           - { os: macos-latest, target: bun-darwin-arm64, asset: ig-orders-mcp-mac-apple-silicon, exe: ig-orders-mcp, pack: zip-mac }
-          - { os: macos-latest, target: bun-darwin-x64, asset: ig-orders-mcp-mac-intel, exe: ig-orders-mcp, pack: zip-mac }
+          - { os: macos-15-intel, target: bun-darwin-x64, asset: ig-orders-mcp-mac-intel, exe: ig-orders-mcp, pack: zip-mac }
           - { os: ubuntu-latest, target: bun-linux-x64, asset: ig-orders-mcp-linux-x64, exe: ig-orders-mcp, pack: tar }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -86,9 +88,9 @@ jobs:
           codesign --force --sign - "dist/${{ matrix.asset }}/${{ matrix.exe }}"
           codesign --verify --verbose "dist/${{ matrix.asset }}/${{ matrix.exe }}"
 
-      # La versione Intel si prova sulla stessa macchina con Rosetta 2.
+      # Se la versione Intel finisce su un Mac con chip Apple, si prova con Rosetta 2.
       - name: Rosetta 2 (prova della versione Intel)
-        if: matrix.target == 'bun-darwin-x64'
+        if: matrix.target == 'bun-darwin-x64' && runner.arch == 'ARM64'
         run: /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
 
       - name: Prove del programma compilato
@@ -124,8 +126,9 @@ jobs:
 
   release:
     name: Pubblica la release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    # always(): parte anche se un Mac non e' arrivato. Windows e Linux li controlla il passo qui sotto.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -135,6 +138,12 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - name: Windows e Linux ci devono essere
+        run: |
+          ls -l out
+          for f in ig-orders-mcp-windows-x64.zip ig-orders-mcp-linux-x64.tar.gz; do
+            [ -f "out/$f" ] || { echo "Manca $f: la release non si pubblica"; exit 1; }
+          done
       - name: Impronte SHA256
         run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2

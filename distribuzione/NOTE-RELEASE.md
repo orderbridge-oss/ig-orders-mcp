@@ -11,6 +11,8 @@ Collega Claude o ChatGPT (app desktop) al tuo conto IG. Programma già pronto: *
 
 Sul Mac il tipo di processore si vede da Menu Mela → Informazioni su questo Mac.
 
+Se il file per il tuo Mac non è ancora nell'elenco qui sotto, installa con un solo comando dal Terminale: `curl -fsSL https://raw.githubusercontent.com/orderbridge-oss/ig-orders-mcp/main/install.sh | sh` (oppure segui il [README](https://github.com/orderbridge-oss/ig-orders-mcp#readme)).
+
 ### Come si installa
 
 1. Estrai lo zip.
