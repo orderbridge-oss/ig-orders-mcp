@@ -12,6 +12,19 @@ Gira **solo sul tuo computer**: le credenziali restano in un file locale e non p
 - **Node.js** versione 18 o superiore: lo installa da solo l'installazione rapida; a mano da [nodejs.org](https://nodejs.org), versione "LTS".
 - Un conto IG con la **chiave API**: su ig.com, My IG → Impostazioni → API. Si crea una chiave per il conto reale e una per il demo.
 
+## Claude: estensione con un doppio clic
+
+Per l'app desktop di **Claude** (Windows e Mac) è il modo più semplice: niente terminale e niente Node.js, perché Claude ha già quello che serve.
+
+1. Dalla pagina delle [release](https://github.com/orderbridge-oss/ig-orders-mcp/releases/latest) scarica `ig-orders-mcp.mcpb`.
+2. Doppio clic sul file: si apre Claude e chiede di installare l'estensione. Se non si apre, trascina il file sulla finestra di Claude (oppure Impostazioni → Estensioni).
+3. Compila i campi: chiave API, username (non l'email) e password IG. Lascia spento "Conto reale" per il demo.
+4. Apri una chat nuova e prova come al [passo 4](#4-riavvia-e-prova).
+
+Chiave API e password le conserva Claude: non finiscono in nessun file. Per cambiarle: Impostazioni → Estensioni → IG Orders → Configura. Il registro delle operazioni va in `<cartella utente>/ig-orders/registro-operazioni.log`.
+
+Se avevi già collegato Claude con il comando o con il programma già pronto, usa una sola delle due strade: con entrambe Claude vede gli strumenti due volte. L'estensione **non vale per ChatGPT**: per ChatGPT usa le strade qui sotto.
+
 ## Installazione rapida: un solo comando
 
 Il comando installa Node.js se manca, ti fa inserire le credenziali, prova il collegamento e collega Claude (per ChatGPT ti mostra cosa scrivere nelle impostazioni).
@@ -183,7 +196,7 @@ Usa ig-orders. Voglio rischiare al massimo 50 euro su EUR/USD con uno stop a 20 
 - **Limita i conti e la size** con le due domande facoltative del setup. Il server rifiuta ordini su altri conti o di size maggiore.
 - **Il margine è una stima** calcolata dalle regole IG dello strumento: controlla sempre anche sulla piattaforma IG.
 - **Registro delle operazioni.** Ogni richiesta di ordine, chiusura o cancellazione, anche quelle rifiutate, viene scritta con data, ora ed esito nel file `registro-operazioni.log`, nella stessa cartella del `.env`. Le credenziali non ci finiscono mai. Se un'operazione arriva a IG ma l'esito non torna indietro, il registro e la chat lo dicono con il riferimento IG: controlla le posizioni prima di riprovare.
-- Le credenziali sono salvate **in chiaro** nel file `.env`, sul tuo computer: non condividerlo.
+- Con il comando o il programma già pronto le credenziali sono salvate **in chiaro** nel file `.env`, sul tuo computer: non condividerlo. Con l'estensione di Claude le conserva Claude.
 - Il server non usa mai il browser: se un'operazione fallisce, ChatGPT riporta l'errore e si ferma.
 
 ## Problemi comuni
@@ -212,7 +225,7 @@ In ChatGPT aggiungi agli argomenti `serve` e il percorso: `/c` · `npx` · `-y` 
 
 ## Aggiornamenti
 
-Con `npx -y` l'app scarica l'ultima versione quando riavvii ChatGPT. Dopo un aggiornamento apri una **chat nuova**.
+Con `npx -y` l'app scarica l'ultima versione quando riavvii ChatGPT. L'estensione di Claude e il programma già pronto si aggiornano scaricando il file nuovo dalle [release](https://github.com/orderbridge-oss/ig-orders-mcp/releases/latest) e rifacendo il doppio clic. Dopo un aggiornamento apri una **chat nuova**.
 
 ## Licenza
 

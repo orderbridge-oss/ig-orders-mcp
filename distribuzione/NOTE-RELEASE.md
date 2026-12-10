@@ -1,6 +1,10 @@
 Collega Claude o ChatGPT (app desktop) al tuo conto IG. Programma già pronto: **non serve installare Node.js**.
 
-### Quale file scaricare
+### Usi Claude? Scarica l'estensione
+
+`ig-orders-mcp.mcpb`: doppio clic, Claude chiede chiave API, username e password IG e hai finito. Vale per Claude su Windows e Mac, **non per ChatGPT**.
+
+### Per ChatGPT (o per Claude senza estensione): quale file scaricare
 
 | Il tuo computer | File |
 |---|---|

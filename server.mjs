@@ -19,7 +19,9 @@
 // come proprie; --file e --config restano accettati quando si lancia il file con node.
 //
 // Le credenziali stanno in un file perche' alcuni client (l'app ChatGPT) non passano le variabili
-// d'ambiente ai server MCP. In modalita' server stdout e' riservato al protocollo: i log vanno su stderr.
+// d'ambiente ai server MCP. Eccezione: installato come estensione di Claude (pacchetto .mcpb) le credenziali
+// le tiene Claude e arrivano come variabili d'ambiente, con IG_ORDERS_DA_APP=1 (vedi configDaApp).
+// In modalita' server stdout e' riservato al protocollo: i log vanno su stderr.
 
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, realpathSync, readdirSync, copyFileSync, chmodSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +31,7 @@ import { homedir } from 'node:os';
 import { createInterface, cursorTo, clearLine } from 'node:readline';
 import { randomInt } from 'node:crypto';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 export const DEFAULT_CONFIG = join(homedir(), 'ig-orders', '.env');
 const COMMANDS = ['serve', 'installa', 'setup', 'test', 'claude', 'chatgpt'];
 // Programma compilato (bun build --compile --define IG_BUILD=...): niente npx, si usa il percorso dell'eseguibile.
@@ -63,7 +65,8 @@ const round = n => Math.round(n * 100) / 100;
 // ---------------------------------------------------------------------------
 // Configurazione
 // ---------------------------------------------------------------------------
-export function loadConfig(argv = process.argv) {
+export function loadConfig(argv = process.argv, procEnv = process.env, home = homedir()) {
+  if (procEnv.IG_ORDERS_DA_APP === '1') return configDaApp(procEnv, home);
   const path = configPath(argv);
   let text;
   try { text = readFileSync(path, 'utf8'); } catch {
@@ -87,6 +90,27 @@ export function loadConfig(argv = process.argv) {
     // Facoltativi: conti su cui si puo' operare e size massima per ordine.
     allowed: (kv.IG_ALLOWED_ACCOUNTS || '').split(',').map(s => s.trim()).filter(Boolean),
     maxSize: kv.IG_MAX_SIZE ? Number(kv.IG_MAX_SIZE.replace(',', '.')) : null,
+  };
+}
+
+// Estensione di Claude (.mcpb): i valori li inserisce il cliente nella finestra dell'estensione e Claude li passa
+// come variabili d'ambiente (vedi manifest.json). Un campo facoltativo lasciato vuoto puo' arrivare vuoto o come
+// segnaposto non sostituito (${user_config.x}): in entrambi i casi vale come non impostato.
+// Il registro va nella cartella ig-orders della cartella utente, come per chi usa il file .env.
+export const APP_HINT = 'In Claude: Impostazioni > Estensioni > ig-orders > Configura';
+export function configDaApp(env, home = homedir()) {
+  const v = k => { const s = String(env[k] ?? '').trim(); return /^\$\{.*\}$/.test(s) ? '' : s; };
+  const missing = [['IG_API_KEY', 'chiave API'], ['IG_IDENTIFIER', 'username'], ['IG_PASSWORD', 'password']]
+    .filter(([k]) => !v(k)).map(([, n]) => n);
+  if (missing.length) return { error: `Nelle impostazioni dell'estensione mancano: ${missing.join(', ')}. ${APP_HINT}.`, missing: true };
+  const ambiente = v('IG_LIVE').toLowerCase() === 'true' ? 'live' : 'demo';
+  const max = Number(v('IG_MAX_SIZE').replace(',', '.'));
+  return {
+    path: null, dir: join(home, 'ig-orders'), app: true, env: ambiente,
+    apiKey: v('IG_API_KEY'), identifier: v('IG_IDENTIFIER'), password: v('IG_PASSWORD'),
+    base: ambiente === 'live' ? 'https://api.ig.com/gateway/deal' : 'https://demo-api.ig.com/gateway/deal',
+    allowed: v('IG_ALLOWED_ACCOUNTS').split(',').map(s => s.trim()).filter(Boolean),
+    maxSize: max > 0 ? max : null,
   };
 }
 
@@ -377,7 +401,7 @@ async function prepareOrder(a) {
   const size = Number(a.size);
   if (!(size > 0)) throw new Error('Size non valida.');
   if (r.minDealSize && size < r.minDealSize.value) throw new Error(`Size sotto il minimo dello strumento (${r.minDealSize.value}).`);
-  if (cfg.maxSize && size > cfg.maxSize) throw new Error(`Size oltre il limite impostato nel file di configurazione (${cfg.maxSize}).`);
+  if (cfg.maxSize && size > cfg.maxSize) throw new Error(`Size oltre il limite impostato nella configurazione (${cfg.maxSize}).`);
   return { acc, m, size, cur: instrumentCurrency(m) };
 }
 
@@ -598,7 +622,7 @@ const TOOLS = [
         sizeCalcolata: size, perditaSeScattaLoStop: round(size * perContratto),
       };
       if (min && size < min) out.attenzione = `La size calcolata (${size}) e' sotto il minimo dello strumento (${min}): serve uno stop piu' vicino o un rischio maggiore. Con la size minima la perdita sarebbe ${round(min * perContratto)}.`;
-      else if (cfg.maxSize && size > cfg.maxSize) out.attenzione = `La size calcolata supera il limite impostato nel file di configurazione (${cfg.maxSize}).`;
+      else if (cfg.maxSize && size > cfg.maxSize) out.attenzione = `La size calcolata supera il limite impostato nella configurazione (${cfg.maxSize}).`;
       const est = size > 0 && entry > 0 ? estimateMargin(m, size, entry, acc) : null;
       out.margineStimato = est?.margineValutaConto ?? est?.margine ?? null;
       out.nota = 'Stima ai prezzi attuali. Uno stop normale puo\' essere eseguito a un prezzo peggiore (slippage), uno stop garantito no.';
@@ -1256,7 +1280,10 @@ const HINTS = {
 
 // Registro locale: una riga per ogni richiesta di scrittura, anche quelle rifiutate dal server o da IG,
 // nella stessa cartella del file di configurazione. Mai credenziali: solo i parametri dell'ordine e l'esito.
-export const registroPath = () => (cfg.path ? join(dirname(cfg.path), 'registro-operazioni.log') : null);
+export const registroPath = () => {
+  const d = cfg.dir || (cfg.path && dirname(cfg.path));
+  return d ? join(d, 'registro-operazioni.log') : null;
+};
 
 // ref = riferimento restituito da IG all'invio: se c'e', la richiesta e' arrivata a IG anche se poi la conferma e' fallita.
 function registra(name, args, ref, out, err) {
@@ -1272,7 +1299,7 @@ function registra(name, args, ref, out, err) {
     out.risultato != null && `risultato ${out.risultato} ${out.valutaRisultato || ''}`.trim(),
   ].filter(Boolean).join(' ');
   const riga = `${new Date().toLocaleString('sv-SE')} | ${cfg.env} | ${name} | ${JSON.stringify(args || {})} | ${esito}\n`;
-  try { appendFileSync(p, riga, 'utf8'); } catch (e) { log('registro non scritto: ' + e.message); }
+  try { mkdirSync(dirname(p), { recursive: true }); appendFileSync(p, riga, 'utf8'); } catch (e) { log('registro non scritto: ' + e.message); }
 }
 
 async function callTool(name, args) {
@@ -1598,6 +1625,7 @@ async function installa(argv, { pause = false } = {}) {
 }
 
 // Solo per le prove automatiche (IG simulato): non usato dal server.
+export const toolList = () => TOOLS.map(({ name, description }) => ({ name, description }));
 export const _test = { callTool, setConfig: c => { cfg = c; }, session, ig, sent, clearCache: () => cache.clear(), resetRate: () => { sent.nonTrading.length = sent.trading.length = 0; blockedUntil.nonTrading = blockedUntil.trading = 0; } };
 
 // Avvio diretto o tramite npx/bin (che su Mac e Linux passa da un link simbolico). Nel programma compilato
@@ -1619,7 +1647,7 @@ if (isMain) {
   else if (command === 'version') console.log(VERSION);
   else {
     cfg = loadConfig(argv);
-    log(cfg.error ? 'configurazione non valida: ' + cfg.error : `avviato ${VERSION}, ambiente ${cfg.env}, configurazione ${cfg.path}`);
+    log(cfg.error ? 'configurazione non valida: ' + cfg.error : `avviato ${VERSION}, ambiente ${cfg.env}, configurazione ${cfg.app ? 'estensione di Claude' : cfg.path}`);
     createInterface({ input: process.stdin }).on('line', line => {
       if (!line.trim()) return;
       let msg;

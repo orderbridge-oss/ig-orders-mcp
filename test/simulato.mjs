@@ -512,6 +512,68 @@ await ok('protocollo: initialize, tools/list, errore di configurazione', () => n
   }, 1500);
 }));
 
+// --- Estensione di Claude (.mcpb): credenziali dalle variabili d'ambiente che passa Claude
+const daApp = (extra = {}) => ({ IG_ORDERS_DA_APP: '1', IG_API_KEY: 'K1', IG_IDENTIFIER: 'u1', IG_PASSWORD: 'p1', ...extra });
+await ok('estensione: credenziali da Claude, il file .env non conta', () => {
+  const c = loadConfig(['', '', join(tmp, 'non-esiste.env')], daApp({ IG_LIVE: 'false', IG_ALLOWED_ACCOUNTS: ' AAA11, BBB22 ', IG_MAX_SIZE: '0,5' }), tmp);
+  assert.equal(c.error, undefined);
+  assert.equal(c.env, 'demo');
+  assert.equal(c.base, 'https://demo-api.ig.com/gateway/deal');
+  assert.deepEqual([c.apiKey, c.identifier, c.password], ['K1', 'u1', 'p1']);
+  assert.deepEqual(c.allowed, ['AAA11', 'BBB22']);
+  assert.equal(c.maxSize, 0.5);
+  assert.equal(c.dir, join(tmp, 'ig-orders'));
+});
+await ok('estensione: conto reale acceso = live', () => assert.equal(loadConfig([], daApp({ IG_LIVE: 'true' }), tmp).env, 'live'));
+await ok('estensione: campi facoltativi vuoti o segnaposto non sostituiti = non impostati', () => {
+  const c = loadConfig([], daApp({ IG_LIVE: '${user_config.conto_reale}', IG_ALLOWED_ACCOUNTS: '${user_config.conti_permessi}', IG_MAX_SIZE: '' }), tmp);
+  assert.equal(c.env, 'demo');
+  assert.deepEqual(c.allowed, []);
+  assert.equal(c.maxSize, null);
+});
+await ok('estensione: credenziale mancante, il messaggio porta alle impostazioni di Claude', () => {
+  const c = loadConfig([], daApp({ IG_PASSWORD: '${user_config.password}', IG_API_KEY: ' ' }), tmp);
+  assert.match(c.error, /mancano: chiave API, password\. In Claude: Impostazioni > Estensioni > ig-orders > Configura/);
+  assert.ok(!/npx|setup/.test(c.error));
+});
+await ok('estensione: il registro va in ig-orders nella cartella utente', () => {
+  _test.setConfig(loadConfig([], daApp(), tmp));
+  assert.equal(registroPath(), join(tmp, 'ig-orders', 'registro-operazioni.log'));
+});
+await ok('estensione: manifest coerente con server e package.json', async () => {
+  const root = join(dirname(server));
+  const { manifest } = await import(pathToFileURL(join(root, 'distribuzione', 'mcpb', 'crea.mjs')).href);
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(manifest.version, pkg.version);
+  assert.equal(manifest.tools.length, 20);
+  assert.equal(manifest.server.mcp_config.env.IG_ORDERS_DA_APP, '1');
+  for (const v of Object.values(manifest.server.mcp_config.env)) {
+    const k = v.match(/^\$\{user_config\.(\w+)\}$/)?.[1];
+    if (k) assert.ok(manifest.user_config[k], `user_config.${k} non definito`);
+  }
+  for (const k of ['api_key', 'password']) assert.equal(manifest.user_config[k].sensitive, true);
+  assert.equal(manifest.user_config.username.sensitive, undefined);
+});
+await ok('estensione: server avviato come lo avvia Claude, senza password', () => new Promise((done, fail) => {
+  const env = { ...process.env, ...daApp({ IG_PASSWORD: '${user_config.password}' }) };
+  const p = spawn(process.execPath, [server], { stdio: ['pipe', 'pipe', 'pipe'], env });
+  let out = '';
+  p.stdout.on('data', d => (out += d));
+  const send = m => p.stdin.write(JSON.stringify(m) + '\n');
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ig_conti', arguments: {} } });
+  setTimeout(() => {
+    p.kill();
+    try {
+      const byId = Object.fromEntries(out.trim().split('\n').map(l => JSON.parse(l)).map(m => [m.id, m]));
+      assert.equal(byId[2].result.tools.length, 20);
+      assert.ok(byId[3].result.isError && /Estensioni > ig-orders > Configura/.test(byId[3].result.content[0].text), byId[3].result.content[0].text);
+      done();
+    } catch (e) { fail(e); }
+  }, 1500);
+}));
+
 // --- Argomenti: il percorso del file e' posizionale (npx intercetta le opzioni --qualcosa)
 await ok('argomenti', () => {
   const p = a => parseArgs(['node', 'server.mjs', ...a]);
